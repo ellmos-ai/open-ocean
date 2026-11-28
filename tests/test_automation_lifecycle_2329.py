@@ -32,6 +32,10 @@ def test_sqlite_persistence_across_restart_and_crud(tmp_path: Path) -> None:
     assert mod_job["state"] == "available"
     assert mod_job["fence"] == 1
 
+    with pytest.raises(RuntimeError, match="kein Lauf aktiv"):
+        reg1.stop_entry("module-cleanup-job", expected_fence=mod_job["fence"])
+    assert reg1.get_entry("module-cleanup-job") == mod_job
+
     with pytest.raises(RuntimeError, match="bestätigter Planung"):
         reg1.trigger_start("module-cleanup-job", start_trigger="routine", dedup_key="run-avail")
 
@@ -74,6 +78,8 @@ def test_sqlite_persistence_across_restart_and_crud(tmp_path: Path) -> None:
     stopped = reg2.stop_entry("module-cleanup-job", expected_fence=3)
     assert stopped["state"] == "ready"
     assert stopped["fence"] == 4
+    with pytest.raises(RuntimeError, match="kein Lauf aktiv"):
+        reg2.stop_entry("module-cleanup-job", expected_fence=stopped["fence"])
 
     reopened = AutomationLifecycleRegistry(db_path=db_path)
     replay = reopened.trigger_start("module-cleanup-job", start_trigger="manual", dedup_key="man-001")

@@ -1099,6 +1099,8 @@ class AutomationLifecycleRegistry:
         cur_fence = int(rec["fence"])
         if cur_fence != expected_fence:
             raise RuntimeError(f"Fence-Konflikt beim Stopp: erwartet {expected_fence}, aktuell {cur_fence}")
+        if rec["state"] != "running":
+            raise RuntimeError(f"Für {eid} ist kein Lauf aktiv")
         new_fence = cur_fence + 1
         now_utc = _utc_now_iso()
 
@@ -1108,7 +1110,7 @@ class AutomationLifecycleRegistry:
                     """
                     UPDATE automation_lifecycle_entries
                     SET fence=?, state='ready', updated_at=?
-                    WHERE id=? AND fence=?
+                    WHERE id=? AND fence=? AND state='running'
                     """,
                     (new_fence, now_utc, eid, expected_fence),
                 )

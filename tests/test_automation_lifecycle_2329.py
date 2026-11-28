@@ -71,6 +71,13 @@ def test_sqlite_persistence_across_restart_and_crud(tmp_path: Path) -> None:
     assert stopped["state"] == "ready"
     assert stopped["fence"] == 4
 
+    reopened = AutomationLifecycleRegistry(db_path=db_path)
+    replay = reopened.trigger_start("module-cleanup-job", start_trigger="manual", dedup_key="man-001")
+    assert replay["deduplicated"] is True
+    assert replay["state"] == "ready"
+    assert replay["fence"] == stopped["fence"]
+    assert len(reopened.list_runs("module-cleanup-job")) == 1
+
     updated = reg2.update_entry("module-cleanup-job", {"title": "Updated Cleanup Job"}, expected_fence=4)
     assert updated["title"] == "Updated Cleanup Job"
     assert updated["fence"] == 5

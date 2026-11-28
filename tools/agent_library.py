@@ -475,6 +475,7 @@ class AutomationLifecycleRegistry:
                 );
                 CREATE INDEX IF NOT EXISTS idx_alc_runs_trigger ON automation_lifecycle_runs(start_trigger, started_at_utc);
                 CREATE INDEX IF NOT EXISTS idx_alc_runs_entry ON automation_lifecycle_runs(entry_id, started_at_utc);
+                CREATE INDEX IF NOT EXISTS idx_alc_runs_dedup ON automation_lifecycle_runs(entry_id, dedup_key);
                 CREATE INDEX IF NOT EXISTS idx_alc_cal_entry ON automation_lifecycle_calendar(entry_id, status);
                 """
             )
@@ -964,7 +965,10 @@ class AutomationLifecycleRegistry:
             raise ValueError(f"Ungültiger Startanlass: {start_trigger}")
         if not str(dedup_key or "").strip():
             raise ValueError("dedup_key fehlt")
-        if self.active_triggers.get(eid) == dedup_key:
+        if self.db_path is None and any(
+            run["entry_id"] == eid and run["dedup_key"] == dedup_key
+            for run in self.runs
+        ):
             return {**self.entries[eid], "deduplicated": True}
 
         rec = self.entries[eid]
@@ -1003,11 +1007,13 @@ class AutomationLifecycleRegistry:
 
         if self.db_path is not None:
             with self._connect() as conn:
-                existing_trig = conn.execute(
-                    "SELECT dedup_key FROM automation_lifecycle_active_triggers WHERE entry_id=?",
-                    (eid,),
+                # Check history and reserve the start under the same write lock.
+                conn.execute("BEGIN IMMEDIATE")
+                recorded = conn.execute(
+                    "SELECT 1 FROM automation_lifecycle_runs WHERE entry_id=? AND dedup_key=? LIMIT 1",
+                    (eid, dedup_key),
                 ).fetchone()
-                if existing_trig and existing_trig["dedup_key"] == dedup_key:
+                if recorded:
                     self._reload_from_db()
                     return {**self.entries[eid], "deduplicated": True}
                 cur = conn.execute(

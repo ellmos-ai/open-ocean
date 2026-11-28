@@ -326,6 +326,8 @@ def blueprints_reader(library_fn: Callable[[], dict]) -> Callable[[], dict]:
                 "kind": "role",
                 "description": str(tpl.get("semantic_route") or tpl.get("prompt") or tpl.get("module_id") or ""),
                 "persona_role": role_id,
+                "module_id": tpl.get("module_id"),
+                "role_source": tpl.get("source"),
                 "persona_prompt": str(tpl.get("prompt") or ""),
                 "version": 1,
                 "is_template": True,

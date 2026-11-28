@@ -59,6 +59,10 @@ def test_sqlite_persistence_across_restart_and_crud(tmp_path: Path) -> None:
     assert dup["deduplicated"] is True
     assert dup["fence"] == 3
 
+    with pytest.raises(RuntimeError, match="bereits ein Lauf aktiv"):
+        reg2.trigger_start("module-cleanup-job", start_trigger="manual", dedup_key="man-002")
+    assert [run["run_id"] for run in reg2.list_runs("module-cleanup-job")] == [started["run_id"]]
+
     # Stale fence on update or stop must fail
     with pytest.raises(RuntimeError, match="Fence-Konflikt"):
         reg2.stop_entry("module-cleanup-job", expected_fence=2)

@@ -974,6 +974,8 @@ class AutomationLifecycleRegistry:
         rec = self.entries[eid]
         if rec["state"] == "available":
             raise RuntimeError("Mitgelieferte Pflegeaufgaben laufen erst nach bestätigter Planung")
+        if self.db_path is None and rec["state"] == "running":
+            raise RuntimeError(f"Für {eid} ist bereits ein Lauf aktiv")
 
         tz = ZoneInfo(rec["timezone"])
         base_now = tz_now or datetime.now(tz)
@@ -1016,12 +1018,14 @@ class AutomationLifecycleRegistry:
                 if recorded:
                     self._reload_from_db()
                     return {**self.entries[eid], "deduplicated": True}
+                if rec["state"] == "running":
+                    raise RuntimeError(f"Für {eid} ist bereits ein Lauf aktiv")
                 cur = conn.execute(
                     """
                     UPDATE automation_lifecycle_entries
                     SET fence=?, state='running', last_start_trigger=?,
                         started_at_local=?, started_at_utc=?, tz_offset=?, updated_at=?
-                    WHERE id=? AND fence=? AND state != 'available'
+                    WHERE id=? AND fence=? AND state NOT IN ('available', 'running')
                     """,
                     (
                         new_fence,

@@ -326,6 +326,8 @@ def blueprints_reader(library_fn: Callable[[], dict]) -> Callable[[], dict]:
                 "kind": "role",
                 "description": str(tpl.get("semantic_route") or tpl.get("prompt") or tpl.get("module_id") or ""),
                 "persona_role": role_id,
+                "module_id": tpl.get("module_id"),
+                "role_source": tpl.get("source"),
                 "persona_prompt": str(tpl.get("prompt") or ""),
                 "version": 1,
                 "is_template": True,
@@ -340,6 +342,16 @@ def blueprints_reader(library_fn: Callable[[], dict]) -> Callable[[], dict]:
             "blueprints": [],
         }
     return read
+
+
+def _notes_limit(raw: str) -> int | None:
+    if not raw.isdecimal():
+        return None
+    try:
+        limit = int(raw)
+    except ValueError:
+        return None
+    return limit if 1 <= limit <= 500 else None
 
 
 class GuiBridge:
@@ -792,12 +804,12 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
             return JSONResponse({"available": False, "reason": "notes_source_unavailable"},
                                 status_code=503, headers={"Cache-Control": "no-store"})
         params = request.query_params
-        raw_limit = params.get("limit", "100")
-        if not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 500:
+        limit = _notes_limit(params.get("limit", "100"))
+        if limit is None:
             return JSONResponse({"detail": "invalid_limit"}, status_code=422, headers={"Cache-Control": "no-store"})
         try:
             return JSONResponse(
-                provider(entry_type=params.get("kind") or params.get("type"), q=params.get("q", ""), limit=int(raw_limit)),
+                provider(entry_type=params.get("kind") or params.get("type"), q=params.get("q", ""), limit=limit),
                 headers={"Cache-Control": "no-store"},
             )
         except gov.GovernanceUnavailable as exc:
@@ -1117,11 +1129,11 @@ def dispatch_bridge_get(bridge: GuiBridge, raw_path: str, raw_query: str = "") -
         provider = bridge.providers["notes"]
         if provider is None:
             return _unavail("notes_source_unavailable")
-        raw_lim = qs.get("limit", "100")
-        if not raw_lim.isdigit() or not 1 <= int(raw_lim) <= 500:
+        limit = _notes_limit(qs.get("limit", "100"))
+        if limit is None:
             return 422, {"detail": "invalid_limit"}
         try:
-            return 200, provider(entry_type=qs.get("kind") or qs.get("type"), q=qs.get("q", ""), limit=int(raw_lim))
+            return 200, provider(entry_type=qs.get("kind") or qs.get("type"), q=qs.get("q", ""), limit=limit)
         except gov.GovernanceUnavailable as exc:
             return _unavail(str(exc))
 

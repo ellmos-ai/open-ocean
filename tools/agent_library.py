@@ -475,6 +475,7 @@ class AutomationLifecycleRegistry:
                 );
                 CREATE INDEX IF NOT EXISTS idx_alc_runs_trigger ON automation_lifecycle_runs(start_trigger, started_at_utc);
                 CREATE INDEX IF NOT EXISTS idx_alc_runs_entry ON automation_lifecycle_runs(entry_id, started_at_utc);
+                CREATE INDEX IF NOT EXISTS idx_alc_runs_dedup ON automation_lifecycle_runs(entry_id, dedup_key);
                 CREATE INDEX IF NOT EXISTS idx_alc_cal_entry ON automation_lifecycle_calendar(entry_id, status);
                 """
             )
@@ -964,12 +965,17 @@ class AutomationLifecycleRegistry:
             raise ValueError(f"Ungültiger Startanlass: {start_trigger}")
         if not str(dedup_key or "").strip():
             raise ValueError("dedup_key fehlt")
-        if self.active_triggers.get(eid) == dedup_key:
+        if self.db_path is None and any(
+            run["entry_id"] == eid and run["dedup_key"] == dedup_key
+            for run in self.runs
+        ):
             return {**self.entries[eid], "deduplicated": True}
 
         rec = self.entries[eid]
         if rec["state"] == "available":
             raise RuntimeError("Mitgelieferte Pflegeaufgaben laufen erst nach bestätigter Planung")
+        if self.db_path is None and rec["state"] == "running":
+            raise RuntimeError(f"Für {eid} ist bereits ein Lauf aktiv")
 
         tz = ZoneInfo(rec["timezone"])
         base_now = tz_now or datetime.now(tz)
@@ -1003,19 +1009,23 @@ class AutomationLifecycleRegistry:
 
         if self.db_path is not None:
             with self._connect() as conn:
-                existing_trig = conn.execute(
-                    "SELECT dedup_key FROM automation_lifecycle_active_triggers WHERE entry_id=?",
-                    (eid,),
+                # Check history and reserve the start under the same write lock.
+                conn.execute("BEGIN IMMEDIATE")
+                recorded = conn.execute(
+                    "SELECT 1 FROM automation_lifecycle_runs WHERE entry_id=? AND dedup_key=? LIMIT 1",
+                    (eid, dedup_key),
                 ).fetchone()
-                if existing_trig and existing_trig["dedup_key"] == dedup_key:
+                if recorded:
                     self._reload_from_db()
                     return {**self.entries[eid], "deduplicated": True}
+                if rec["state"] == "running":
+                    raise RuntimeError(f"Für {eid} ist bereits ein Lauf aktiv")
                 cur = conn.execute(
                     """
                     UPDATE automation_lifecycle_entries
                     SET fence=?, state='running', last_start_trigger=?,
                         started_at_local=?, started_at_utc=?, tz_offset=?, updated_at=?
-                    WHERE id=? AND fence=? AND state != 'available'
+                    WHERE id=? AND fence=? AND state NOT IN ('available', 'running')
                     """,
                     (
                         new_fence,
@@ -1089,6 +1099,8 @@ class AutomationLifecycleRegistry:
         cur_fence = int(rec["fence"])
         if cur_fence != expected_fence:
             raise RuntimeError(f"Fence-Konflikt beim Stopp: erwartet {expected_fence}, aktuell {cur_fence}")
+        if rec["state"] != "running":
+            raise RuntimeError(f"Für {eid} ist kein Lauf aktiv")
         new_fence = cur_fence + 1
         now_utc = _utc_now_iso()
 
@@ -1098,7 +1110,7 @@ class AutomationLifecycleRegistry:
                     """
                     UPDATE automation_lifecycle_entries
                     SET fence=?, state='ready', updated_at=?
-                    WHERE id=? AND fence=?
+                    WHERE id=? AND fence=? AND state='running'
                     """,
                     (new_fence, now_utc, eid, expected_fence),
                 )

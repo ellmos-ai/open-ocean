@@ -465,3 +465,40 @@ def test_lifecycle_selects_verified_astro_consumer_without_jinja(tmp_path):
     assert spec["env"]["OCEAN_GUI_SOURCE_COMMIT"] == COMMIT
     assert spec["command"][1].endswith("ocean_runtime.py")
     assert spec["runtime_url"].endswith("/control/")
+
+@pytest.mark.parametrize("route", ["/api/notes", "/api/denkarium"])
+def test_notes_limit_is_consistent_across_bridge_adapters(route):
+    from urllib.parse import urlencode
+
+    calls = []
+
+    def notes(**filters):
+        calls.append(filters)
+        return {"entries": []}
+
+    def require_test_session(request):
+        if request.headers.get("X-Test-Session") != "allowed":
+            raise HTTPException(status_code=401)
+
+    bridge = GuiBridge(notes=notes)
+    app = FastAPI()
+    mount_gui_bridge(app, bridge, require_test_session, require_test_session)
+    with TestClient(app) as client:
+        assert client.get(route).status_code == 401
+        headers = {"X-Test-Session": "allowed"}
+        for value in ("0", "501", "invalid", "\u00b2"):
+            query = {"limit": value}
+            response = client.get(route, params=query, headers=headers)
+            assert (response.status_code, response.json()) == (422, {"detail": "invalid_limit"})
+            assert gui_bridge.dispatch_bridge_get(bridge, route, urlencode(query)) == (
+                422, {"detail": "invalid_limit"}
+            )
+        assert calls == []
+
+        query = {"limit": "500", "kind": "note", "q": "sample"}
+        response = client.get(route, params=query, headers=headers)
+        assert (response.status_code, response.json()) == (200, {"entries": []})
+        assert gui_bridge.dispatch_bridge_get(bridge, route, urlencode(query)) == (
+            200, {"entries": []}
+        )
+    assert calls == [{"limit": 500, "entry_type": "note", "q": "sample"}] * 2

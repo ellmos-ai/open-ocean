@@ -8,14 +8,18 @@ Covers:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Protocol, Sequence
 
 ESCALATION_SCHEMA = "ellmos.escalation-ladder.v1"
 AUTHORITY_EVIDENCE_SCHEMA = "ellmos.authority-evidence.v1"
 COGNITIVE_AUTHORITY_LOOP_SCHEMA = "ellmos.cognitive-authority-loop.v1"
+THREE_PILLAR_ADMISSION_SCHEMA = "ellmos.three-pillar-admission.v1"
 PERSONA_ROUTING_SCHEMA = "ellmos.persona-routing.v2"
 LEARNING_CANDIDATE_SCHEMA = "ellmos.learning-loop-candidate.v1"
 AGENT_LIBRARY_SCHEMA = "ellmos.agent-library.v1"
@@ -213,10 +217,24 @@ ACTION_MIN_AUTHORITY = {
     "maintenance_schedule": "boss",
     "protected_branch_merge": "operator",
     "module_activate": "operator",
+    "public_branch_push": "operator",
     "external_publish": "user_gate",
     "store_submission": "user_gate",
     "lock_override": "user_gate",
+    "public_tag_push": "user_gate",
+    "wip_remote_push": "user_gate",
+    "data_file_stage": "user_gate",
+    "destructive_delete": "user_gate",
 }
+# Precedence for competing verified authority sources (highest -> lowest).
+AUTHORITY_SOURCE_HIERARCHY = (
+    "live_user_word",
+    "explicit_user_decision",
+    "decision_ledger",
+    "stored_policy_rule",
+    "user_mind_hypothesis",
+    "model_inference",
+)
 INTERVAL_REF_RE = re.compile(r"^(config|routine|policy):[A-Za-z0-9._/-]+$")
 
 
@@ -768,3 +786,439 @@ def evaluate_capability_permission(
     }
 
 
+# ---------------------------------------------------------------------------
+# 3-Pillar Admission Evaluator (ellmos.three-pillar-admission.v1)
+# Pillar 1: Capabilities | Pillar 2: Authority (Pinpoint) | Pillar 3: Safety/Trust Port
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CapabilityProfile:
+    """Agent/model capability profile (Pillar 1, sourced from clutch / models.local)."""
+
+    strengths: tuple[str, ...] = ()
+    weaknesses: tuple[str, ...] = ()
+    dependencies: tuple[str, ...] = ()
+    quality_score: float = 0.8
+    domain_scores: Mapping[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class CapabilityRequirements:
+    """Task capability requirements (Pillar 1)."""
+
+    task_class: str
+    required_tools: tuple[str, ...] = ()
+    min_quality: float = 0.0
+    forbidden_weaknesses: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AuthorityDemand:
+    """Task authority demand as spectrum action + minimum level threshold (Pillar 2)."""
+
+    spectrum_action: str
+    threshold_level: str
+    tunnel_tier: str = "semantic_tunneling"
+    target_locked: bool = False
+
+
+@dataclass(frozen=True)
+class PinpointLocator:
+    """NemoFold-style verbatim pinpoint citation anchored by source hash and line span."""
+
+    source_id: str
+    source_hash: str
+    line_start: int
+    line_end: int
+    quote: str
+    decision_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AuthorityClaim:
+    """Claimed authority backed by one or more PinpointLocators."""
+
+    claim_id: str
+    authority_class: str
+    granted_level: str
+    locators: tuple[PinpointLocator, ...] = ()
+    effective_time_utc: str | None = None
+    superseded: bool = False
+
+
+@dataclass(frozen=True)
+class SafetyRequirement:
+    """Task safety / trust clearance requirement (Pillar 3)."""
+
+    risk_class: str = "standard"
+    min_trust_score: int = 50
+    requires_two_model_review: bool = False
+
+
+@dataclass(frozen=True)
+class TrustClearance:
+    """Read-only clearance snapshot consumed from T-20261122-744680401 (agent-trust-gate)."""
+
+    actor: str
+    domain: str
+    trust_score: int
+    area_restricted: bool = False
+    restriction_reason: str | None = None
+    two_model_review_verified: bool = False
+    clearance_ref: str | None = None
+
+
+class TrustClearancePort(Protocol):
+    """Port interface to the external trust ledger (T-20261122-744680401); no local trust scoring."""
+
+    def get_clearance(
+        self,
+        actor: str,
+        domain: str,
+        *,
+        clearance_ref: str | None = None,
+    ) -> TrustClearance | None: ...
+
+
+def _normalized_sha256(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def _parse_iso_ts(ts: str | None) -> float:
+    if not ts:
+        return 0.0
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def verify_pinpoint_locator(
+    locator: PinpointLocator,
+    source_texts: Mapping[str, str],
+    *,
+    superseded_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Deterministically verify a NemoFold-style pinpoint locator against source text."""
+    if locator.decision_id and locator.decision_id in set(superseded_ids):
+        return {
+            "verified": False,
+            "reason_code": "superseded_by_terraforming",
+            "source_id": locator.source_id,
+            "decision_id": locator.decision_id,
+        }
+    raw_source = source_texts.get(locator.source_id)
+    if raw_source is None:
+        return {
+            "verified": False,
+            "reason_code": "unknown_source",
+            "source_id": locator.source_id,
+            "decision_id": locator.decision_id,
+        }
+    actual_hash = _normalized_sha256(raw_source)
+    if not locator.source_hash or locator.source_hash.strip().casefold() != actual_hash:
+        return {
+            "verified": False,
+            "reason_code": "source_hash_mismatch",
+            "source_id": locator.source_id,
+            "decision_id": locator.decision_id,
+        }
+    lines = raw_source.replace("\r\n", "\n").split("\n")
+    if locator.line_start < 1 or locator.line_end < locator.line_start or locator.line_end > len(lines):
+        return {
+            "verified": False,
+            "reason_code": "line_range_out_of_bounds",
+            "source_id": locator.source_id,
+            "decision_id": locator.decision_id,
+        }
+    span_text = "\n".join(lines[locator.line_start - 1 : locator.line_end])
+    norm_quote = _normalize_quote(locator.quote)
+    norm_span = _normalize_quote(span_text)
+    if "superseded" in norm_span.casefold() and "superseded" not in norm_quote.casefold():
+        return {
+            "verified": False,
+            "reason_code": "superseded_by_terraforming",
+            "source_id": locator.source_id,
+            "decision_id": locator.decision_id,
+        }
+    if not norm_quote or norm_quote not in norm_span:
+        return {
+            "verified": False,
+            "reason_code": "quote_not_found_in_line_span",
+            "source_id": locator.source_id,
+            "decision_id": locator.decision_id,
+        }
+    return {
+        "verified": True,
+        "reason_code": "verified_pinpoint_locator",
+        "source_id": locator.source_id,
+        "decision_id": locator.decision_id,
+        "line_start": locator.line_start,
+        "line_end": locator.line_end,
+    }
+
+
+def resolve_authority_claims(
+    claims: Sequence[AuthorityClaim],
+    *,
+    source_texts: Mapping[str, str] | None = None,
+    superseded_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Verify and rank competing authority claims by ``AUTHORITY_SOURCE_HIERARCHY`` + recency."""
+    sources = source_texts or {}
+    verified: list[AuthorityClaim] = []
+    rejected: list[dict[str, Any]] = []
+
+    for claim in claims:
+        if claim.superseded:
+            rejected.append({"claim_id": claim.claim_id, "reason_code": "superseded_claim"})
+            continue
+        if claim.authority_class not in AUTHORITY_SOURCE_HIERARCHY:
+            rejected.append({"claim_id": claim.claim_id, "reason_code": "unknown_authority_class"})
+            continue
+        if claim.granted_level not in AUTHORITY_LEVELS:
+            rejected.append({"claim_id": claim.claim_id, "reason_code": "unknown_authority_level"})
+            continue
+        if not claim.locators:
+            rejected.append({"claim_id": claim.claim_id, "reason_code": "missing_pinpoint_locator"})
+            continue
+        locator_fail = None
+        for loc in claim.locators:
+            check = verify_pinpoint_locator(loc, sources, superseded_ids=superseded_ids)
+            if not check["verified"]:
+                locator_fail = check["reason_code"]
+                break
+        if locator_fail is not None:
+            rejected.append({"claim_id": claim.claim_id, "reason_code": locator_fail})
+            continue
+        verified.append(claim)
+
+    if not verified:
+        return {"winner": None, "verified_count": 0, "rejected": rejected}
+
+    def _sort_key(c: AuthorityClaim) -> tuple[int, float, int]:
+        # Lower hierarchy index wins; newest timestamp breaks ties; higher granted level breaks equal ties.
+        return (
+            -AUTHORITY_SOURCE_HIERARCHY.index(c.authority_class),
+            _parse_iso_ts(c.effective_time_utc),
+            authority_rank(c.granted_level),
+        )
+
+    winner = max(verified, key=_sort_key)
+    return {
+        "winner": {
+            "claim_id": winner.claim_id,
+            "authority_class": winner.authority_class,
+            "granted_level": winner.granted_level,
+            "effective_time_utc": winner.effective_time_utc,
+        },
+        "verified_count": len(verified),
+        "rejected": rejected,
+    }
+
+
+class ThreePillarAdmissionEvaluator:
+    """Evaluates (1) Capabilities, (2) Pinpoint Authority, and (3) Trust Clearance Port."""
+
+    def __init__(self, *, trust_port: TrustClearancePort | None = None) -> None:
+        self._trust_port = trust_port
+
+    def evaluate(
+        self,
+        *,
+        actor: str,
+        domain: str,
+        capability_profile: CapabilityProfile,
+        capability_requirements: CapabilityRequirements,
+        authority_demand: AuthorityDemand,
+        safety_requirement: SafetyRequirement,
+        authority_claims: Sequence[AuthorityClaim] = (),
+        source_texts: Mapping[str, str] | None = None,
+        superseded_ids: Sequence[str] = (),
+        active_goal_or_plan_id: str | None = None,
+        authority_ref: str | None = None,
+        clearance_ref: str | None = None,
+    ) -> dict[str, Any]:
+        # --- Pillar 1: Capabilities ---
+        norm_deps = {d.strip().casefold() for d in capability_profile.dependencies if d.strip()}
+        norm_weak = {w.strip().casefold() for w in capability_profile.weaknesses if w.strip()}
+        missing_deps = [
+            t for t in capability_requirements.required_tools if t.strip().casefold() not in norm_deps
+        ]
+        weakness_targets = list(capability_requirements.forbidden_weaknesses)
+        if capability_requirements.task_class.strip():
+            weakness_targets.append(capability_requirements.task_class.strip())
+        matched_weaknesses = [
+            w for w in dict.fromkeys(weakness_targets) if w.strip().casefold() in norm_weak
+        ]
+        effective_quality = capability_profile.quality_score
+        if capability_profile.domain_scores:
+            if domain in capability_profile.domain_scores:
+                effective_quality = float(capability_profile.domain_scores[domain])
+            elif capability_requirements.task_class in capability_profile.domain_scores:
+                effective_quality = float(
+                    capability_profile.domain_scores[capability_requirements.task_class]
+                )
+        cap_reasons: list[str] = []
+        if missing_deps:
+            cap_reasons.append("missing_capability_dependencies")
+        if matched_weaknesses:
+            cap_reasons.append("capability_weakness_conflict")
+        if effective_quality < capability_requirements.min_quality:
+            cap_reasons.append("insufficient_capability_quality")
+        cap_pillar = {
+            "passed": len(cap_reasons) == 0,
+            "reason_code": "capabilities_verified" if not cap_reasons else cap_reasons[0],
+            "reasons": cap_reasons,
+            "missing_dependencies": missing_deps,
+            "matched_weaknesses": matched_weaknesses,
+            "quality_score": effective_quality,
+        }
+
+        # --- Pillar 2: Authority (5-level ladder + 3-tier tunneling + Pinpoint claims) ---
+        action_min = ACTION_MIN_AUTHORITY.get(authority_demand.spectrum_action, "user_gate")
+        demand_level = (
+            authority_demand.threshold_level
+            if authority_demand.threshold_level in AUTHORITY_LEVELS
+            else "user_gate"
+        )
+        effective_required_level = (
+            action_min if authority_rank(action_min) >= authority_rank(demand_level) else demand_level
+        )
+        if authority_demand.target_locked:
+            effective_required_level = "user_gate"
+
+        claim_resolution = resolve_authority_claims(
+            authority_claims,
+            source_texts=source_texts,
+            superseded_ids=superseded_ids,
+        )
+        winner = claim_resolution["winner"]
+        has_semantic_context = bool(
+            (active_goal_or_plan_id and active_goal_or_plan_id.strip())
+            or (authority_ref and authority_ref.strip())
+        )
+        tier1_eligible = (
+            authority_demand.tunnel_tier == "semantic_tunneling"
+            and not authority_demand.target_locked
+            and effective_required_level == "worker"
+            and has_semantic_context
+        )
+
+        if winner is not None and authority_rank(winner["granted_level"]) >= authority_rank(
+            effective_required_level
+        ):
+            auth_passed = True
+            auth_reason = "pinpoint_authority_verified"
+        elif tier1_eligible:
+            auth_passed = True
+            auth_reason = "semantic_tunneling_tier1_verified"
+        else:
+            auth_passed = False
+            if claim_resolution["rejected"]:
+                auth_reason = str(claim_resolution["rejected"][0]["reason_code"])
+            elif effective_required_level == "user_gate":
+                auth_reason = "user_gate_pinpoint_authority_required"
+            else:
+                auth_reason = "insufficient_authority"
+
+        auth_pillar = {
+            "passed": auth_passed,
+            "reason_code": auth_reason,
+            "spectrum_action": authority_demand.spectrum_action,
+            "required_level": effective_required_level,
+            "tunnel_tier": authority_demand.tunnel_tier,
+            "winner": winner,
+            "rejected_claims": claim_resolution["rejected"],
+        }
+
+        # --- Pillar 3: Safety / Trust Clearance Port (fail-closed, zero local scoring) ---
+        clearance = (
+            self._trust_port.get_clearance(actor, domain, clearance_ref=clearance_ref)
+            if self._trust_port is not None
+            else None
+        )
+        if clearance is None:
+            safety_pillar = {
+                "passed": False,
+                "reason_code": "trust_clearance_unavailable",
+                "risk_class": safety_requirement.risk_class,
+                "min_trust_score": safety_requirement.min_trust_score,
+                "trust_score": None,
+                "area_restricted": True,
+            }
+        elif clearance.area_restricted:
+            safety_pillar = {
+                "passed": False,
+                "reason_code": "area_restricted",
+                "risk_class": safety_requirement.risk_class,
+                "min_trust_score": safety_requirement.min_trust_score,
+                "trust_score": clearance.trust_score,
+                "area_restricted": True,
+                "restriction_reason": clearance.restriction_reason,
+                "clearance_ref": clearance.clearance_ref,
+            }
+        elif clearance.trust_score < safety_requirement.min_trust_score:
+            safety_pillar = {
+                "passed": False,
+                "reason_code": "insufficient_trust_score",
+                "risk_class": safety_requirement.risk_class,
+                "min_trust_score": safety_requirement.min_trust_score,
+                "trust_score": clearance.trust_score,
+                "area_restricted": False,
+                "clearance_ref": clearance.clearance_ref,
+            }
+        elif safety_requirement.requires_two_model_review and not clearance.two_model_review_verified:
+            safety_pillar = {
+                "passed": False,
+                "reason_code": "two_model_review_required",
+                "risk_class": safety_requirement.risk_class,
+                "min_trust_score": safety_requirement.min_trust_score,
+                "trust_score": clearance.trust_score,
+                "area_restricted": False,
+                "clearance_ref": clearance.clearance_ref,
+            }
+        else:
+            safety_pillar = {
+                "passed": True,
+                "reason_code": "trust_clearance_verified",
+                "risk_class": safety_requirement.risk_class,
+                "min_trust_score": safety_requirement.min_trust_score,
+                "trust_score": clearance.trust_score,
+                "area_restricted": False,
+                "clearance_ref": clearance.clearance_ref,
+            }
+
+        failed_pillars = [
+            name
+            for name, pillar in (
+                ("capabilities", cap_pillar),
+                ("authority", auth_pillar),
+                ("safety", safety_pillar),
+            )
+            if not pillar["passed"]
+        ]
+        at_user_gate = effective_required_level == "user_gate"
+        escalation = {
+            "needed": len(failed_pillars) > 0,
+            "escalate_via": "decision-avatar" if (not auth_passed and at_user_gate) else None,
+            "ask_where_to_get": (
+                ("decision-avatar", "user_gate")
+                if (not auth_passed and at_user_gate)
+                else (INWARD_FIRST_AUTHORITY_CASCADE if not auth_passed else ())
+            ),
+        }
+        return {
+            "schema": THREE_PILLAR_ADMISSION_SCHEMA,
+            "allowed": len(failed_pillars) == 0,
+            "actor": actor,
+            "domain": domain,
+            "failed_pillars": failed_pillars,
+            "pillars": {
+                "capabilities": cap_pillar,
+                "authority": auth_pillar,
+                "safety": safety_pillar,
+            },
+            "escalation": escalation,
+        }

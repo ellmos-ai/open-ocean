@@ -376,7 +376,14 @@ def build_parser() -> argparse.ArgumentParser:
         "check",
         help="Prüft ob eine Aktion durch Auftrag, Zitat oder Hard-Gate gedeckt ist",
     )
-    auth_check.add_argument("--action-class", required=True, help="Aktionsklasse (z. B. internal_delivery, branch_commit)")
+    auth_check.add_argument(
+        "--action-class",
+        required=True,
+        help=(
+            "Aktionsklasse (z. B. internal_delivery, branch_commit, public_branch_push, "
+            "public_tag_push, wip_remote_push, data_file_stage, destructive_delete)"
+        ),
+    )
     auth_check.add_argument("--irreversible", action="store_true", help="Aktion als nicht umkehrbar markieren")
     auth_check.add_argument("--target-locked", action="store_true", help="Ziel trägt aktiven Lock")
     auth_check.add_argument("--authority-ref", help="Autoritäts-/Ticket-/Entscheidungsreferenz")

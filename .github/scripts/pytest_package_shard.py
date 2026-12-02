@@ -24,7 +24,6 @@ EXPECTED_SYSTEMS = {
 }
 BOUND_FIELDS = (
     "run_id",
-    "run_attempt",
     "commit",
     "github_sha",
     "os",
@@ -208,6 +207,15 @@ def _run_shard(args: argparse.Namespace) -> int:
     for field in BOUND_FIELDS:
         if plan.get(field) != binding[field]:
             _fail(f"package test plan binding mismatch for {field}")
+    plan_attempt = plan.get("run_attempt")
+    actual_attempt = binding["run_attempt"]
+    if (
+        not isinstance(plan_attempt, int)
+        or isinstance(plan_attempt, bool)
+        or not isinstance(actual_attempt, int)
+        or actual_attempt < plan_attempt
+    ):
+        _fail("package test plan run_attempt is invalid or newer than current run_attempt")
 
     planned_nodeids = plan.get("nodeids")
     if planned_nodeids != nodeids:

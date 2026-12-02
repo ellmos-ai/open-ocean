@@ -36,7 +36,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/tasks", "/modules"]
+        "surfaces": [
+          "/tasks",
+          "/modules"
+        ]
       }
     },
     "ellmos-worker": {
@@ -80,7 +83,11 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/chat", "/skills", "/system/ocean"]
+        "surfaces": [
+          "/chat",
+          "/skills",
+          "/system/ocean"
+        ]
       }
     },
     "learning-loop": {
@@ -91,7 +98,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/skills", "/modules"]
+        "surfaces": [
+          "/skills",
+          "/modules"
+        ]
       }
     },
     "agent-library": {
@@ -102,7 +112,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/skills", "/chat"]
+        "surfaces": [
+          "/skills",
+          "/chat"
+        ]
       }
     },
     "capability-views": {
@@ -113,7 +126,11 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/skills/ocean", "/system/ocean", "/modules"]
+        "surfaces": [
+          "/skills/ocean",
+          "/system/ocean",
+          "/modules"
+        ]
       }
     },
     "governance-bridge": {
@@ -124,7 +141,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/system/ocean", "/modules"]
+        "surfaces": [
+          "/system/ocean",
+          "/modules"
+        ]
       }
     },
     "doc-keeper": {
@@ -135,7 +155,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/notizen", "/modules"]
+        "surfaces": [
+          "/notizen",
+          "/modules"
+        ]
       }
     },
     "ellmos-voice-io": {
@@ -146,7 +169,9 @@
       "integration_status": "adapter",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/chat"]
+        "surfaces": [
+          "/chat"
+        ]
       }
     },
     "ellmos-talk": {
@@ -157,7 +182,9 @@
       "integration_status": "adapter",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/chat"]
+        "surfaces": [
+          "/chat"
+        ]
       }
     },
     "ellmos-sensation": {
@@ -168,7 +195,9 @@
       "integration_status": "adapter",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/system/ocean"]
+        "surfaces": [
+          "/system/ocean"
+        ]
       }
     },
     "ellmos-homecontrol": {
@@ -179,7 +208,9 @@
       "integration_status": "demo",
       "demo_mode": true,
       "ui": {
-        "surfaces": ["/system/ocean"]
+        "surfaces": [
+          "/system/ocean"
+        ]
       }
     },
     "ellmos-robotics": {
@@ -190,7 +221,9 @@
       "integration_status": "demo",
       "demo_mode": true,
       "ui": {
-        "surfaces": ["/system/ocean"]
+        "surfaces": [
+          "/system/ocean"
+        ]
       }
     },
     "ellmos-universal-gui": {
@@ -201,7 +234,16 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/modules", "/system/ocean", "/life", "/tasks", "/skills", "/chat", "/notizen", "/routinen"]
+        "surfaces": [
+          "/modules",
+          "/system/ocean",
+          "/life",
+          "/tasks",
+          "/skills",
+          "/chat",
+          "/notizen",
+          "/routinen"
+        ]
       }
     },
     "llm-note": {
@@ -212,7 +254,9 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/notizen"]
+        "surfaces": [
+          "/notizen"
+        ]
       }
     },
     "ellmos-agents-bundle": {
@@ -223,7 +267,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/skills", "/chat"]
+        "surfaces": [
+          "/skills",
+          "/chat"
+        ]
       }
     },
     "ellmos-coordination-choice-bundle": {
@@ -234,7 +281,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/system/ocean", "/modules"]
+        "surfaces": [
+          "/system/ocean",
+          "/modules"
+        ]
       }
     },
     "ellmos-knowledge-bundle": {
@@ -245,7 +295,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/skills", "/notizen"]
+        "surfaces": [
+          "/skills",
+          "/notizen"
+        ]
       }
     },
     "ellmos-memory-human-context-bundle": {
@@ -256,7 +309,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/life", "/chat"]
+        "surfaces": [
+          "/life",
+          "/chat"
+        ]
       }
     },
     "ellmos-working-memory-bundle": {
@@ -278,7 +334,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/chat", "/life"]
+        "surfaces": [
+          "/chat",
+          "/life"
+        ]
       }
     },
     "ellmos-daily-life-bundle": {
@@ -289,7 +348,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/life", "/routinen"]
+        "surfaces": [
+          "/life",
+          "/routinen"
+        ]
       }
     },
     "ellmos-doc-handler-bundle": {
@@ -300,7 +362,9 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/notizen"]
+        "surfaces": [
+          "/notizen"
+        ]
       }
     },
     "ellmos-finance-assist-bundle": {
@@ -311,7 +375,10 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/life", "/financial"]
+        "surfaces": [
+          "/life",
+          "/financial"
+        ]
       }
     },
     "ellmos-health-assist-bundle": {
@@ -322,7 +389,9 @@
       "integration_status": "adapter",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/life"]
+        "surfaces": [
+          "/life"
+        ]
       }
     },
     "ellmos-knowledge-search-choice-bundle": {
@@ -333,7 +402,9 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/skills"]
+        "surfaces": [
+          "/skills"
+        ]
       }
     },
     "ellmos-media-production-bundle": {
@@ -344,7 +415,9 @@
       "integration_status": "live",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/chat"]
+        "surfaces": [
+          "/chat"
+        ]
       }
     },
     "ellmos-voice-media-assist-bundle": {
@@ -355,7 +428,35 @@
       "integration_status": "adapter",
       "demo_mode": false,
       "ui": {
-        "surfaces": ["/chat"]
+        "surfaces": [
+          "/chat"
+        ]
+      }
+    },
+    "connectors": {
+      "id": "connectors",
+      "name": "Connectors (Messaging & Webhook Adapters)",
+      "category": "extension",
+      "agent_only": false,
+      "integration_status": "adapter",
+      "demo_mode": false,
+      "ui": {
+        "surfaces": [
+          "/connectors"
+        ]
+      }
+    },
+    "lock-master": {
+      "id": "lock-master",
+      "name": "Lock Master (Lock & Permission Registry)",
+      "category": "core",
+      "agent_only": false,
+      "integration_status": "adapter",
+      "demo_mode": false,
+      "ui": {
+        "surfaces": [
+          "/governance/sperren"
+        ]
       }
     }
   }

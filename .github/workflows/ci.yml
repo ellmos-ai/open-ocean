@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
@@ -68,6 +69,7 @@ jobs:
           name: junit-${{ matrix.os }}-py${{ matrix.python-version }}-shard-${{ matrix.shard }}
           path: junit-shard-${{ matrix.shard }}.xml
           if-no-files-found: ignore
+          overwrite: true
 
   package-tests:
     name: Package test plan (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -106,10 +108,11 @@ jobs:
       - name: Upload cell-specific package test plan
         uses: actions/upload-artifact@v4
         with:
-          name: package-test-plan-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-${{ matrix.python-version }}
+          name: package-test-plan-${{ github.run_id }}-${{ matrix.os }}-${{ matrix.python-version }}
           path: ${{ runner.temp }}/package-plan.json
           if-no-files-found: error
           retention-days: 1
+          overwrite: true
 
   package-test-shards:
     name: Package tests (${{ matrix.os }}, Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
@@ -117,7 +120,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 12
+      max-parallel: 5
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
@@ -142,7 +145,7 @@ jobs:
       - name: Download cell-specific package test plan
         uses: actions/download-artifact@v4
         with:
-          name: package-test-plan-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-${{ matrix.python-version }}
+          name: package-test-plan-${{ github.run_id }}-${{ matrix.os }}-${{ matrix.python-version }}
           path: ${{ runner.temp }}/package-test-plan
 
       - name: Validate complete collection and run assigned package shard

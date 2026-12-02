@@ -413,3 +413,586 @@ class TestThreePillarAdmissionEvaluator:
         assert "capabilities" in res["failed_pillars"]
         assert "playwright" in res["pillars"]["capabilities"]["missing_dependencies"]
         assert "ui-layout-vision" in res["pillars"]["capabilities"]["matched_weaknesses"]
+
+    def test_agent_trust_gate_adapter_and_tunnel_valve_tiers_1_2_3(self) -> None:
+        from tools.escalation_ladder import (
+            AgentTrustGateAdapter,
+            AuthorityClaim,
+            AuthorityDemand,
+            CapabilityProfile,
+            CapabilityRequirements,
+            PinpointLocator,
+            SafetyRequirement,
+            ThreePillarAdmissionEvaluator,
+        )
+
+        sources = self._sample_sources()
+        # Adapter using stdlib score map + callback (no third-party package required, INV-LOCAL-01)
+        adapter = AgentTrustGateAdapter(
+            scores={
+                ("worker@HOST", "local-repo"): 45,  # degraded: ban=20 < 45 < min=60 -> tier2_collapsed_to_review
+                ("worker@HOST", "banned-domain"): 15,  # <= ban=20 -> tier1_area_restricted
+                ("worker@HOST", "clean-domain"): 85,  # >= 60 -> open
+                ("star@HOST", "public-git-ops"): 100,  # perfect trust -> still never bypasses Tier 3 hard_gate
+            },
+            default_min_trust_score=60,
+            default_ban_threshold=20,
+        )
+        evaluator = ThreePillarAdmissionEvaluator(trust_port=adapter)
+        cap_profile = CapabilityProfile(
+            strengths=("python", "git", "git_release"),
+            weaknesses=(),
+            dependencies=("git", "gh"),
+            quality_score=0.95,
+        )
+
+        # 1) Degraded trust (45): Tier 1 semantic_tunneling in local worktree STAYS OPEN
+        res_t1 = evaluator.evaluate(
+            actor="worker@HOST",
+            domain="local-repo",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git", required_tools=("git",)),
+            authority_demand=AuthorityDemand(
+                spectrum_action="branch_commit",
+                threshold_level="worker",
+                tunnel_tier="semantic_tunneling",
+            ),
+            active_goal_or_plan_id="GOAL-LOCAL",
+            safety_requirement=SafetyRequirement(risk_class="standard", min_trust_score=60),
+        )
+        assert res_t1["allowed"] is True
+        assert res_t1["pillars"]["safety"]["valve_state"] == "tier2_collapsed_to_review"
+        assert res_t1["pillars"]["authority"]["passed"] is True
+
+        # 2) Degraded trust (45): Tier 2 quote_evidence_tunnel COLLAPSES to second-instance/operator review
+        op_claim = AuthorityClaim(
+            claim_id="c-op",
+            authority_class="decision_ledger",
+            granted_level="operator",
+            locators=(
+                PinpointLocator(
+                    source_id="DECISIONS.md",
+                    source_hash=_sha256(sources["DECISIONS.md"]),
+                    line_start=2,
+                    line_end=2,
+                    quote="normal policy",
+                ),
+            ),
+            effective_time_utc="2026-12-02T09:00:00Z",
+        )
+        res_t2 = evaluator.evaluate(
+            actor="worker@HOST",
+            domain="local-repo",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git", required_tools=("git",)),
+            authority_demand=AuthorityDemand(
+                spectrum_action="public_branch_push",
+                threshold_level="operator",
+                tunnel_tier="quote_evidence_tunnel",
+            ),
+            authority_claims=(op_claim,),
+            source_texts=sources,
+            safety_requirement=SafetyRequirement(risk_class="standard", min_trust_score=60),
+        )
+        assert res_t2["allowed"] is False
+        assert "safety" in res_t2["failed_pillars"]
+        assert res_t2["pillars"]["safety"]["valve_state"] == "tier2_collapsed_to_review"
+        assert res_t2["pillars"]["safety"]["reason_code"] == "tier2_tunnel_collapsed_to_review"
+
+        # 3) Banned trust (15 <= 20): even Tier 1 is blocked in banned-domain, clean-domain stays free
+        res_ban = evaluator.evaluate(
+            actor="worker@HOST",
+            domain="banned-domain",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git", required_tools=("git",)),
+            authority_demand=AuthorityDemand(
+                spectrum_action="branch_commit",
+                threshold_level="worker",
+                tunnel_tier="semantic_tunneling",
+            ),
+            active_goal_or_plan_id="GOAL-LOCAL",
+            safety_requirement=SafetyRequirement(risk_class="standard", min_trust_score=60),
+        )
+        assert res_ban["allowed"] is False
+        assert "safety" in res_ban["failed_pillars"]
+        assert res_ban["pillars"]["safety"]["valve_state"] == "tier1_area_restricted"
+
+        res_clean = evaluator.evaluate(
+            actor="worker@HOST",
+            domain="clean-domain",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git", required_tools=("git",)),
+            authority_demand=AuthorityDemand(
+                spectrum_action="branch_commit",
+                threshold_level="worker",
+                tunnel_tier="semantic_tunneling",
+            ),
+            active_goal_or_plan_id="GOAL-LOCAL",
+            safety_requirement=SafetyRequirement(risk_class="standard", min_trust_score=60),
+        )
+        assert res_clean["allowed"] is True
+        assert res_clean["pillars"]["safety"]["valve_state"] == "open"
+
+        # 4) Trust 100 + decision_avatar claiming user_gate NEVER bypasses Tier 3 hard_gate
+        avatar_claim = AuthorityClaim(
+            claim_id="c-av",
+            authority_class="decision_avatar",
+            granted_level="user_gate",
+            locators=(
+                PinpointLocator(
+                    source_id="DECISIONS.md",
+                    source_hash=_sha256(sources["DECISIONS.md"]),
+                    line_start=2,
+                    line_end=2,
+                    quote="normal policy",
+                ),
+            ),
+            effective_time_utc="2026-12-02T09:50:00Z",
+        )
+        res_t3 = evaluator.evaluate(
+            actor="star@HOST",
+            domain="public-git-ops",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git_release", required_tools=("git", "gh")),
+            authority_demand=AuthorityDemand(
+                spectrum_action="public_tag_push",
+                threshold_level="user_gate",
+                tunnel_tier="hard_gate",
+            ),
+            authority_claims=(avatar_claim,),
+            source_texts=sources,
+            safety_requirement=SafetyRequirement(risk_class="high_public_egress", min_trust_score=80),
+        )
+        assert res_t3["allowed"] is False
+        assert "authority" in res_t3["failed_pillars"]
+
+        # 5) Callback / duck-typed ledger mode in AgentTrustGateAdapter
+        cb_adapter = AgentTrustGateAdapter(
+            ledger_fn=lambda actor, domain: {"score": 78, "two_model_review_verified": True}
+            if actor == "cb@HOST"
+            else None
+        )
+        clearance = cb_adapter.get_clearance("cb@HOST", "local-repo")
+        assert clearance is not None
+        assert clearance.trust_score == 78
+        assert clearance.valve_state == "open"
+        assert clearance.two_model_review_verified is True
+
+    def test_proximity_time_decay_direction_shift_and_disambiguator_stages_a_b_c_d(self) -> None:
+        from tools.escalation_ladder import (
+            AgentTrustGateAdapter,
+            AuthorityClaim,
+            AuthorityDemand,
+            CapabilityProfile,
+            CapabilityRequirements,
+            PinpointLocator,
+            SafetyRequirement,
+            ThreePillarAdmissionEvaluator,
+            evaluate_disambiguator_gate,
+            resolve_authority_claims,
+            tunnel_authority_strength,
+        )
+
+        sources = self._sample_sources()
+        ref_time = "2026-12-02T10:00:00Z"
+
+        c_live = AuthorityClaim(
+            claim_id="c-live",
+            authority_class="live_user_word",
+            granted_level="user_gate",
+            locators=(
+                PinpointLocator(
+                    source_id="CHAT.log",
+                    source_hash=_sha256(sources["CHAT.log"]),
+                    line_start=1,
+                    line_end=1,
+                    quote="Approve release tag v1.0.0 now.",
+                ),
+            ),
+            effective_time_utc="2026-12-02T09:55:00Z",
+            direction_tag="public_release",
+        )
+        c_recent = AuthorityClaim(
+            claim_id="c-recent",
+            authority_class="recent_user_session",
+            granted_level="operator",
+            locators=(
+                PinpointLocator(
+                    source_id="DECISIONS.md",
+                    source_hash=_sha256(sources["DECISIONS.md"]),
+                    line_start=2,
+                    line_end=2,
+                    quote="normal policy",
+                ),
+            ),
+            effective_time_utc="2026-12-02T09:50:00Z",
+        )
+        c_ledger_today = AuthorityClaim(
+            claim_id="c-ledger-today",
+            authority_class="decision_ledger",
+            granted_level="user_gate",
+            locators=(
+                PinpointLocator(
+                    source_id="DECISIONS.md",
+                    source_hash=_sha256(sources["DECISIONS.md"]),
+                    line_start=3,
+                    line_end=3,
+                    quote="Lukas approved pushing release tag v1.0.0 to public origin.",
+                    decision_id="D-100",
+                ),
+            ),
+            effective_time_utc="2026-12-02T09:55:00Z",
+        )
+        c_ledger_90d = AuthorityClaim(
+            claim_id="c-ledger-90d",
+            authority_class="decision_ledger",
+            granted_level="user_gate",
+            locators=(
+                PinpointLocator(
+                    source_id="DECISIONS.md",
+                    source_hash=_sha256(sources["DECISIONS.md"]),
+                    line_start=2,
+                    line_end=2,
+                    quote="normal policy",
+                ),
+            ),
+            effective_time_utc="2026-09-03T10:00:00Z",
+            forbids_action=True,
+            direction_tag="local_only",
+        )
+        c_superseded = AuthorityClaim(
+            claim_id="c-sup",
+            authority_class="decision_ledger",
+            granted_level="user_gate",
+            effective_time_utc="2026-12-02T09:55:00Z",
+            superseded=True,
+        )
+        c_mind = AuthorityClaim(
+            claim_id="c-mind",
+            authority_class="user_mind_hypothesis",
+            granted_level="operator",
+            locators=(
+                PinpointLocator(
+                    source_id="DECISIONS.md",
+                    source_hash=_sha256(sources["DECISIONS.md"]),
+                    line_start=2,
+                    line_end=2,
+                    quote="normal policy",
+                ),
+            ),
+            effective_time_utc="2026-12-02T09:55:00Z",
+            direction_tag="local_only",
+        )
+        c_model = AuthorityClaim(
+            claim_id="c-model",
+            authority_class="model_inference",
+            granted_level="worker",
+            effective_time_utc="2026-12-02T09:55:00Z",
+        )
+
+        # Proximity + time-decay monotonicity
+        s_live = tunnel_authority_strength(c_live, reference_time_utc=ref_time)
+        s_recent = tunnel_authority_strength(c_recent, reference_time_utc=ref_time)
+        s_ledger_today = tunnel_authority_strength(c_ledger_today, reference_time_utc=ref_time)
+        s_ledger_90d = tunnel_authority_strength(c_ledger_90d, reference_time_utc=ref_time)
+        s_sup = tunnel_authority_strength(c_superseded, reference_time_utc=ref_time)
+        s_mind = tunnel_authority_strength(c_mind, reference_time_utc=ref_time)
+        s_model = tunnel_authority_strength(c_model, reference_time_utc=ref_time)
+
+        assert s_live == 1.0
+        assert s_recent == 0.85
+        assert s_ledger_today == 0.7
+        assert 0.0 < s_ledger_90d < s_ledger_today
+        assert s_sup == 0.0
+        assert s_mind == 0.5
+        assert s_model == 0.15
+
+        resolved = resolve_authority_claims(
+            [c_ledger_90d, c_mind, c_live],
+            source_texts=sources,
+            reference_time_utc=ref_time,
+            avatar_expected_direction="local_only",
+        )
+        assert resolved["winner"]["claim_id"] == "c-live"
+        assert resolved["winner"]["proximity_radius"] == 1
+        assert resolved["winner"]["tunnel_authority_strength"] == 1.0
+        assert resolved["direction_shift"]["detected"] is True
+        assert resolved["direction_shift"]["deviates_from_avatar"] is True
+        assert resolved["direction_shift"]["age_days_gap"] >= 89.0
+
+        # Direct /disambiguator 4-stage matrix + Overconfidence-Guard checks
+        st_a = evaluate_disambiguator_gate(risk_level="low", ambiguity_level="low")
+        assert st_a["stage"] == "A" and st_a["allowed"] is True
+        st_b = evaluate_disambiguator_gate(
+            missing_target=True,
+            destructive_or_exposure=False,
+            multiple_valid_interpretations=True,
+            risk_level="low",
+        )
+        assert st_b["overconfidence_guard_triggered"] is True
+        assert st_b["stage"] == "B" and st_b["allowed"] is True
+        st_c = evaluate_disambiguator_gate(
+            destructive_or_exposure=True,
+            risk_level="high",
+            direction_shift=resolved["direction_shift"],
+            confirm_direction_shift=False,
+        )
+        assert st_c["stage"] == "C"
+        assert st_c["allowed"] is False
+        assert st_c["reason_code"] == "direction_shift_confirmation_required"
+        st_d = evaluate_disambiguator_gate(
+            missing_target=True,
+            destructive_or_exposure=True,
+            multiple_valid_interpretations=True,
+            risk_level="high",
+            ambiguity_level="high",
+        )
+        assert st_d["stage"] == "D"
+        assert st_d["allowed"] is False
+        assert st_d["reason_code"] == "clarification_dialogue_required"
+
+        # Integrated ThreePillarAdmissionEvaluator Stage C pause -> confirm_direction_shift=True -> pass
+        adapter = AgentTrustGateAdapter(
+            scores={("rel@HOST", "public-git-ops"): 92},
+            two_model_review_verified=True,
+        )
+        evaluator = ThreePillarAdmissionEvaluator(trust_port=adapter)
+        cap_profile = CapabilityProfile(
+            strengths=("git_release",),
+            weaknesses=(),
+            dependencies=("git", "gh"),
+            quality_score=0.96,
+        )
+        paused = evaluator.evaluate(
+            actor="rel@HOST",
+            domain="public-git-ops",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git_release", required_tools=("git", "gh")),
+            authority_demand=AuthorityDemand(
+                spectrum_action="public_tag_push",
+                threshold_level="user_gate",
+                tunnel_tier="hard_gate",
+            ),
+            authority_claims=(c_ledger_90d, c_mind, c_live),
+            source_texts=sources,
+            safety_requirement=SafetyRequirement(
+                risk_class="high_public_egress",
+                min_trust_score=80,
+                requires_two_model_review=True,
+            ),
+            reference_time_utc=ref_time,
+            avatar_expected_direction="local_only",
+            confirm_direction_shift=False,
+        )
+        assert paused["allowed"] is False
+        assert "disambiguation" in paused["failed_pillars"]
+        assert paused["disambiguation"]["stage"] == "C"
+        assert paused["disambiguation"]["reason_code"] == "direction_shift_confirmation_required"
+        assert paused["direction_shift"]["detected"] is True
+        assert paused["direction_shift"]["deviates_from_avatar"] is True
+
+        confirmed = evaluator.evaluate(
+            actor="rel@HOST",
+            domain="public-git-ops",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git_release", required_tools=("git", "gh")),
+            authority_demand=AuthorityDemand(
+                spectrum_action="public_tag_push",
+                threshold_level="user_gate",
+                tunnel_tier="hard_gate",
+            ),
+            authority_claims=(c_ledger_90d, c_mind, c_live),
+            source_texts=sources,
+            safety_requirement=SafetyRequirement(
+                risk_class="high_public_egress",
+                min_trust_score=80,
+                requires_two_model_review=True,
+            ),
+            reference_time_utc=ref_time,
+            avatar_expected_direction="local_only",
+            confirm_direction_shift=True,
+        )
+        assert confirmed["allowed"] is True
+        assert confirmed["direction_shift"]["detected"] is True
+        assert confirmed["pillars"]["authority"]["tunnel_authority_strength"] == 1.0
+
+    def test_inward_first_cascade_returned_when_non_user_gate_authority_missing(self) -> None:
+        from tools.escalation_ladder import (
+            INWARD_FIRST_AUTHORITY_CASCADE,
+            AgentTrustGateAdapter,
+            AuthorityDemand,
+            CapabilityProfile,
+            CapabilityRequirements,
+            SafetyRequirement,
+            ThreePillarAdmissionEvaluator,
+        )
+
+        adapter = AgentTrustGateAdapter(scores={("op@HOST", "local-repo"): 85})
+        res = ThreePillarAdmissionEvaluator(trust_port=adapter).evaluate(
+            actor="op@HOST",
+            domain="local-repo",
+            capability_profile=CapabilityProfile(
+                strengths=("git",),
+                weaknesses=(),
+                dependencies=("git",),
+                quality_score=0.9,
+            ),
+            capability_requirements=CapabilityRequirements(task_class="git", required_tools=("git",)),
+            authority_demand=AuthorityDemand(
+                spectrum_action="protected_branch_merge",
+                threshold_level="operator",
+                tunnel_tier="quote_evidence_tunnel",
+            ),
+            safety_requirement=SafetyRequirement(risk_class="standard", min_trust_score=60),
+        )
+        assert res["allowed"] is False
+        assert "authority" in res["failed_pillars"]
+        assert tuple(res["escalation"]["ask_where_to_get"]) == INWARD_FIRST_AUTHORITY_CASCADE
+        assert tuple(res["escalation"]["ask_where_to_get"]) == (
+            "context_tunnel_and_goal",
+            "decisions_and_user_mind",
+            "parent_orchestrator",
+            "user_gate",
+        )
+
+    def test_adapter_events_stdlib_fallback_and_evaluator_stage_b_and_d(self) -> None:
+        from tools.escalation_ladder import (
+            AgentTrustGateAdapter,
+            AuthorityClaim,
+            AuthorityDemand,
+            CapabilityProfile,
+            CapabilityRequirements,
+            PinpointLocator,
+            SafetyRequirement,
+            ThreePillarAdmissionEvaluator,
+        )
+
+        raw_log = "2026-12-01: Clean verified build on local-repo.\n"
+        sources = self._sample_sources()
+        sources["LOG.txt"] = raw_log
+        valid_hash = hashlib.sha256(raw_log.encode("utf-8")).hexdigest()
+
+        # Pure stdlib trust_events evaluation (valid quote -> open; tampered quote -> fail-closed restricted)
+        ok_adapter = AgentTrustGateAdapter(
+            trust_events=[
+                {
+                    "agent_id": "a@HOST",
+                    "domain": "local-repo",
+                    "delta": +20,
+                    "evidence": {
+                        "source_id": "LOG.txt",
+                        "quote": "Clean verified build on local-repo.",
+                        "source_hash": valid_hash,
+                    },
+                }
+            ],
+            source_resolver=lambda sid: sources.get(sid, ""),
+            default_min_trust_score=60,
+        )
+        ok_cl = ok_adapter.get_clearance("a@HOST", "local-repo")
+        assert ok_cl is not None
+        assert ok_cl.trust_score == 70
+        assert ok_cl.valve_state == "open"
+
+        bad_adapter = AgentTrustGateAdapter(
+            trust_events=[
+                {
+                    "agent_id": "a@HOST",
+                    "domain": "local-repo",
+                    "delta": +40,
+                    "evidence": {
+                        "source_id": "LOG.txt",
+                        "quote": "Fabricated praise not in log",
+                        "source_hash": valid_hash,
+                    },
+                }
+            ],
+            source_resolver=lambda sid: sources.get(sid, ""),
+        )
+        bad_cl = bad_adapter.get_clearance("a@HOST", "local-repo")
+        assert bad_cl is not None
+        assert bad_cl.area_restricted is True
+        assert bad_cl.valve_state == "tier1_area_restricted"
+
+        evaluator = ThreePillarAdmissionEvaluator(trust_port=ok_adapter)
+        cap_profile = CapabilityProfile(
+            strengths=("git",),
+            weaknesses=(),
+            dependencies=("git",),
+            quality_score=0.95,
+        )
+
+        # Low-risk direction shift -> Stage B allowed with visible contradiction_notice
+        c_old = AuthorityClaim(
+            claim_id="c-old",
+            authority_class="decision_ledger",
+            granted_level="worker",
+            locators=(
+                PinpointLocator(
+                    source_id="DECISIONS.md",
+                    source_hash=_sha256(sources["DECISIONS.md"]),
+                    line_start=2,
+                    line_end=2,
+                    quote="normal policy",
+                ),
+            ),
+            effective_time_utc="2026-09-01T10:00:00Z",
+            direction_tag="draft_only",
+        )
+        c_live = AuthorityClaim(
+            claim_id="c-live",
+            authority_class="live_user_word",
+            granted_level="operator",
+            locators=(
+                PinpointLocator(
+                    source_id="CHAT.log",
+                    source_hash=_sha256(sources["CHAT.log"]),
+                    line_start=1,
+                    line_end=1,
+                    quote="Approve release tag v1.0.0 now.",
+                ),
+            ),
+            effective_time_utc="2026-12-02T09:58:00Z",
+            direction_tag="feature_commit",
+        )
+        res_b = evaluator.evaluate(
+            actor="a@HOST",
+            domain="local-repo",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git", required_tools=("git",)),
+            authority_demand=AuthorityDemand(
+                spectrum_action="branch_commit",
+                threshold_level="worker",
+                tunnel_tier="quote_evidence_tunnel",
+            ),
+            authority_claims=(c_old, c_live),
+            source_texts=sources,
+            safety_requirement=SafetyRequirement(risk_class="low", min_trust_score=60),
+            reference_time_utc="2026-12-02T10:00:00Z",
+        )
+        assert res_b["allowed"] is True
+        assert res_b["disambiguation"]["stage"] == "B"
+        assert res_b["disambiguation"]["contradiction_notice"]
+
+        # High ambiguity + high risk -> Stage D clarification_dialogue_required
+        res_d = evaluator.evaluate(
+            actor="a@HOST",
+            domain="local-repo",
+            capability_profile=cap_profile,
+            capability_requirements=CapabilityRequirements(task_class="git", required_tools=("git",)),
+            authority_demand=AuthorityDemand(
+                spectrum_action="public_branch_push",
+                threshold_level="operator",
+                tunnel_tier="quote_evidence_tunnel",
+            ),
+            authority_claims=(c_live,),
+            source_texts=sources,
+            safety_requirement=SafetyRequirement(risk_class="high", min_trust_score=60),
+            missing_target=True,
+            multiple_valid_interpretations=True,
+            ambiguity_level="high",
+        )
+        assert res_d["allowed"] is False
+        assert "disambiguation" in res_d["failed_pillars"]
+        assert res_d["disambiguation"]["stage"] == "D"
+        assert res_d["disambiguation"]["reason_code"] == "clarification_dialogue_required"

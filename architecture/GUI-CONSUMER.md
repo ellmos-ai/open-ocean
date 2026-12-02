@@ -5,11 +5,11 @@ kein Laufzeit-, Browser- oder Geräteabnahmebeleg. Open Ocean bleibt Version 0.1
 
 ## Release und Herkunft
 
-`architecture/gui-consumer.v1.json` bindet den veröffentlichten
-[GUI-Release 0.2.41](https://github.com/ellmos-ai/ellmos-system-gui/releases/tag/v0.2.41)
-an Quellencommit `2ac523c9cc8c09c0509345c71ced8c55bfb47806` und Archiv-SHA-256
-`8d31420046a9b5dcfc57bcf28fbfaa454dde91cfa7655891c7f60d9f8e67bd47`.
-Das Originalarchiv enthält 51 HTML-Seiten und 414 im Distmanifest deklarierte
+`architecture/gui-consumer.v1.json` bindet den gepinnten Stand
+[GUI 0.2.42](https://github.com/ellmos-ai/ellmos-system-gui/releases/tag/v0.2.42)
+an den gemeinsamen Quellencommit `95cf176ba7f80bf94ce56de8fa15a9aab5a975e0` und den Archiv-SHA-256
+`1edcf7ae0fa1cec3547be27472a612405c5321eac0fc2eb636b0b185c7b5a378`.
+Das Archiv enthält 52 HTML-Seiten und 418 im Distmanifest deklarierte
 Dateien. Der Pin behält `status=pinned_artifact_only` und `activation_ready=false`:
 Archivprüfung, Platzierung, Backendadapter und Geräteabnahme benötigen jeweils
 ihren eigenen Beleg. Die vorhandenen Consumer prüfen das veröffentlichte Artefakt;
@@ -157,7 +157,7 @@ Es ist kein Livenessbeleg. `verification_scope=adapter` und
 `runtime_verified=false` machen diese Grenze maschinenlesbar. Eine vorhandene
 HTML-Seite ist kein nativer Anbieter. Der Seitenstatus wird aus dem vorhandenen
 Seitenlesemanifest und den tatsächlich gebundenen Moduladaptern ermittelt.
-Die 26 HTML-Seiten im Release belegen keine vollständige Adapterabdeckung.
+Die 52 HTML-Seiten im Release belegen keine vollständige Adapterabdeckung.
 Native Slots/Tasks und Schreibaktionen bleiben
 ausdrücklich nicht verfügbar; ihre Adapterrouten antworten mit HTTP 503.
 

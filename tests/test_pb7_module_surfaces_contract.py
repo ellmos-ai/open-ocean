@@ -97,3 +97,18 @@ def test_ocean_stack_bridge_module_surfaces_integration() -> None:
     assert "ellmos-robotics" in exts
     assert exts["ellmos-robotics"].get("demo_mode") is True
     assert exts["ellmos-robotics"].get("integration_status") == "demo"
+
+
+def test_open_ocean_root_manifest_declares_pb7_ui_surfaces() -> None:
+    """Verify open-ocean's own ellmos-module.v2.json declares PB-7 ui.surfaces aligned with module-surfaces.v1.json."""
+    root_manifest = json.loads((ROOT / "ellmos-module.v2.json").read_text(encoding="utf-8"))
+    ui = root_manifest.get("ui")
+    assert isinstance(ui, dict), "open-ocean/ellmos-module.v2.json must declare ui"
+    assert ui.get("agent_only") is False
+    assert ui.get("surfaces") == ["/system/ocean", "/modules"]
+
+    surfaces_data = json.loads(MODULE_SURFACES_PATH.read_text(encoding="utf-8"))
+    entry = surfaces_data["modules"].get("open-ocean")
+    assert entry is not None, "open-ocean must be registered in module-surfaces.v1.json"
+    _check_surface_contract(entry, "open-ocean")
+    assert entry["ui"]["surfaces"] == ui["surfaces"]

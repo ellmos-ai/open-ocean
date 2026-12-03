@@ -171,13 +171,25 @@ class OceanDevIntegrationTests(unittest.TestCase):
 
         apply_output = []
         with mock.patch("sys.stdout", new=io.StringIO()):
-            apply_code = main(self._common_args(apply=True), emitter=apply_output.append)
+            apply_code = main(self._common_args(apply=True) + ["--report", str(self.workspace / "blocked.json")],
+                              emitter=apply_output.append)
         self.assertEqual(apply_code, 4)
         report = json.loads(apply_output[-1])
         self.assertEqual(report["preflight"]["state"], "blocked")
         self.assertEqual(report["preflight"]["blocking_required_components"], [{
             "ref": "module:present-module", "kind": "module", "reason": "no-catalog-entry",
         }])
+        self.assertEqual(report["diagnostic_report"]["state"], "skipped")
+        self.assertEqual(report["diagnostic_report"]["reason"], "report path is inside an install target")
+        self.assertFalse(self.workspace.exists())
+
+        safe_report_path = self.root / "blocked-report.json"
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            safe_code = main(self._common_args(apply=True) + ["--report", str(safe_report_path)],
+                             emitter=lambda _: None)
+        self.assertEqual(safe_code, 4)
+        self.assertEqual(json.loads(safe_report_path.read_text(encoding="utf-8"))["diagnostic_report"]["state"],
+                         "written")
         self.assertFalse(self.workspace.exists())
 
     def test_apply_stops_before_writes_for_unresolved_required_skill(self):

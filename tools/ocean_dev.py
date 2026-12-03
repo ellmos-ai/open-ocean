@@ -245,7 +245,9 @@ def required_component_preflight(
         if component.requirement != "required":
             continue
         if component.kind == "module":
-            action = "package-plan" if component.ref in package_refs else fetch_by_ref.get(component.ref)
+            if component.ref in package_refs:
+                continue
+            action = fetch_by_ref.get(component.ref)
             if action not in allowed_module_actions:
                 blockers.append({"ref": component.ref, "kind": "module", "reason": action or "missing-fetch-plan"})
         elif component.kind == "skill":
@@ -866,7 +868,25 @@ def _main(argv: list[str] | None = None, *, emitter=print) -> int:
             if bindings_summary is not None:
                 preflight_report["component_bindings"] = bindings_summary
             if args.report:
-                args.report.write_text(json.dumps(preflight_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                report_path = args.report.resolve(strict=False)
+                protected_roots = [args.workspace.resolve(strict=False), skills_dir.resolve(strict=False)]
+                if package_plan is not None:
+                    protected_roots.append(Path(package_plan["environment"]["venv"]).resolve(strict=False))
+                if any(report_path.is_relative_to(root) for root in protected_roots):
+                    preflight_report["diagnostic_report"] = {
+                        "state": "skipped", "reason": "report path is inside an install target",
+                    }
+                elif not report_path.parent.is_dir():
+                    preflight_report["diagnostic_report"] = {
+                        "state": "skipped", "reason": "report parent directory does not exist",
+                    }
+                else:
+                    preflight_report["diagnostic_report"] = {"state": "written"}
+                    try:
+                        report_path.write_text(json.dumps(preflight_report, indent=2, ensure_ascii=False) + "\n",
+                                               encoding="utf-8")
+                    except OSError:
+                        preflight_report["diagnostic_report"] = {"state": "skipped", "reason": "report write failed"}
             emitter(bounded_json(preflight_report, limit=16 * 1024 * 1024).decode()
                     if args.json else render_text(preflight_report))
             return 4

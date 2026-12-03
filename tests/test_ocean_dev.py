@@ -159,6 +159,51 @@ class OceanDevIntegrationTests(unittest.TestCase):
         fetch = {o["ref"]: o for o in report["fetch"]}
         self.assertEqual(fetch["module:present-module"]["action"], "planned")
 
+    def test_apply_stops_before_writes_when_required_module_has_no_catalog_plan(self):
+        self.catalog_path.write_text(json.dumps({"modules": []}), encoding="utf-8")
+        dry_run_output = []
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            dry_code = main(self._common_args(apply=False), emitter=dry_run_output.append)
+        self.assertEqual(dry_code, 0)
+        dry_report = json.loads(dry_run_output[-1])
+        self.assertEqual(dry_report["fetch"][0]["action"], "no-catalog-entry")
+        self.assertFalse(self.workspace.exists())
+
+        apply_output = []
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            apply_code = main(self._common_args(apply=True), emitter=apply_output.append)
+        self.assertEqual(apply_code, 4)
+        report = json.loads(apply_output[-1])
+        self.assertEqual(report["preflight"]["state"], "blocked")
+        self.assertEqual(report["preflight"]["blocking_required_components"], [{
+            "ref": "module:present-module", "kind": "module", "reason": "no-catalog-entry",
+        }])
+        self.assertFalse(self.workspace.exists())
+
+    def test_apply_stops_before_writes_for_unresolved_required_skill(self):
+        manifest_path = self.bundles_root / "manifests" / "bundles" / "b1" / "bundle.v1.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["components"][1]["requirement"] = "required"
+        manifest.pop("content_hash", None)
+        manifest["content_hash"] = canonical_hash(manifest)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.skeleton.write_text(json.dumps({
+            "authority": {"runtime_authority": False},
+            "bundle_refs": [{"ref": "b1", "content_hash": manifest["content_hash"]}],
+            "rings": {"1": {"name": "core", "members": ["b1"]}},
+        }), encoding="utf-8")
+        self.registry_path.write_text(json.dumps({"components": []}), encoding="utf-8")
+
+        output = []
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            code = main(self._common_args(apply=True), emitter=output.append)
+        self.assertEqual(code, 4)
+        report = json.loads(output[-1])
+        self.assertEqual(report["preflight"]["blocking_required_components"], [{
+            "ref": "skill:decide", "kind": "skill", "reason": "unresolved",
+        }])
+        self.assertFalse(self.workspace.exists())
+
     def test_report_exposes_resolved_runtime_metadata_for_lifecycle_consumers(self):
         report_path = self.root / "report.json"
 

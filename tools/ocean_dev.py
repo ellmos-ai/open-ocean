@@ -222,6 +222,44 @@ def activate_skills(components: list[Any], adapter: Any, skills_source_root: Pat
     return outcomes
 
 
+def required_component_preflight(
+    components: list[Any], fetch_outcomes: list[Any], activate_outcomes: list[dict[str, Any]],
+    *, package_refs: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Reject an apply plan that cannot resolve every required installable component.
+
+    A required module may still have Resolve status ``unresolved`` while its
+    pinned Fetch/Place is correctly planned. Access surfaces are declarations
+    and are intentionally never fetched.
+    """
+    package_refs = package_refs or set()
+    fetch_by_ref = {outcome.ref: outcome.action for outcome in fetch_outcomes}
+    activate_by_ref = {outcome.get("ref"): outcome.get("action") for outcome in activate_outcomes}
+    blockers: list[dict[str, str]] = []
+    allowed_module_actions = {
+        "planned", "present", "present-pinned-provider", "skipped-present-in-workspace", "placed",
+    }
+    allowed_skill_actions = {"planned", "skipped-already-present", "activated", "skipped-exists"}
+
+    for component in components:
+        if component.requirement != "required":
+            continue
+        if component.kind == "module":
+            action = "package-plan" if component.ref in package_refs else fetch_by_ref.get(component.ref)
+            if action not in allowed_module_actions:
+                blockers.append({"ref": component.ref, "kind": "module", "reason": action or "missing-fetch-plan"})
+        elif component.kind == "skill":
+            action = activate_by_ref.get(component.ref)
+            if component.status != "resolved" or action not in allowed_skill_actions:
+                blockers.append({
+                    "ref": component.ref, "kind": "skill",
+                    "reason": action or ("unresolved" if component.status != "resolved" else "missing-activation-plan"),
+                })
+        elif component.kind != "access_surface":
+            blockers.append({"ref": component.ref, "kind": component.kind, "reason": "unsupported-required-kind"})
+    return blockers
+
+
 def _read_activation_log_entries(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -748,6 +786,7 @@ def _main(argv: list[str] | None = None, *, emitter=print) -> int:
         emitter(f"ERROR: {exc}", file=sys.stderr)
         return 3
     activation_summary = apply_activation_check(components, adapter)
+    required_components = list(components)
     package_components = []
     package_evidence = None
     try:
@@ -757,7 +796,6 @@ def _main(argv: list[str] | None = None, *, emitter=print) -> int:
                     or args.python_package_plan_output.resolve(strict=False).is_relative_to(
                         Path(package_plan["environment"]["venv"]))):
                 raise PackageError("prepared plan requires an explicit artifact outside the target")
-            package_write_artifact(args.python_package_plan_output, package_plan)
         elif package_plan is not None:
             validate_package_plan(package_plan, observed_components)
         if package_plan is not None:
@@ -800,6 +838,38 @@ def _main(argv: list[str] | None = None, *, emitter=print) -> int:
         prospective_activate = activate_skills(
             components, adapter, skills_source_root, apply=False
         )
+        blockers = required_component_preflight(
+            required_components, prospective_fetch, prospective_activate,
+            package_refs=set(package_plan["component_refs"]) if package_plan is not None else set(),
+        )
+        if blockers:
+            preflight_report = {
+                "schema": "ellmos.open-ocean-up-report.v1",
+                "ring": selection,
+                "apply": True,
+                "host": adapter.name,
+                "verify": {
+                    "bundles_checked": len(verifications), "all_ok": all(v.ok for v in verifications),
+                    "results": [v.as_dict() for v in verifications],
+                },
+                "activation_check": activation_summary,
+                "components": [component.as_dict() for component in required_components],
+                "fetch": [outcome.as_dict() for outcome in prospective_fetch],
+                "activate": prospective_activate,
+                "preflight": {"state": "blocked", "blocking_required_components": blockers},
+            }
+            if package_evidence is not None:
+                preflight_report["python_packages"] = package_evidence
+            if source_pin_receipt is not None:
+                preflight_report["source_pins"] = source_pin_receipt
+            bindings_summary = component_bindings_summary(component_bindings, required_components)
+            if bindings_summary is not None:
+                preflight_report["component_bindings"] = bindings_summary
+            if args.report:
+                args.report.write_text(json.dumps(preflight_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            emitter(bounded_json(preflight_report, limit=16 * 1024 * 1024).decode()
+                    if args.json else render_text(preflight_report))
+            return 4
         try:
             preflight_activation_log(log_path, prospective_fetch, prospective_activate)
             if package_plan is not None:
@@ -811,6 +881,9 @@ def _main(argv: list[str] | None = None, *, emitter=print) -> int:
         except ActivationLogError as exc:
             emitter(f"ERROR: {exc}", file=sys.stderr)
             return 4
+
+    if args.python_package_request and package_plan is not None:
+        package_write_artifact(args.python_package_plan_output, package_plan)
 
     fetch_outcomes = plan_and_fetch(components, args.modules_catalog, args.workspace, apply=args.apply)
     if gui_release:

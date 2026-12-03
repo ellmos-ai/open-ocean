@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
+from starlette.requests import Request
 
 try:
     from .capability_views import ocean_inventory, skill_library, software_inventory
@@ -364,6 +365,7 @@ class GuiBridge:
                  software: Callable[[], dict] | None = None, audit: Callable[..., dict] | None = None,
                  task_assignees: Callable[[], dict] | None = None, task_result: Callable[..., dict] | None = None,
                  tasks: Callable[..., dict] | None = None, task_detail: Callable[..., dict] | None = None,
+                 native_agents: Any | None = None,
                  blueprints: Callable[[], dict] | None = None, agent_library: Callable[[], dict] | None = None,
                  notes: Callable[..., dict] | None = None):
         self.gui = gui
@@ -371,6 +373,7 @@ class GuiBridge:
                           "ocean": ocean, "skills": skills, "registry": registry, "locks": locks, "usecases": usecases,
                           "software": software, "audit": audit, "task_assignees": task_assignees,
                           "task_result": task_result, "tasks": tasks, "task_detail": task_detail,
+                          "native_agents": native_agents,
                           "blueprints": blueprints, "agent_library": agent_library, "notes": notes}
         self.modules = modules or []
 
@@ -461,7 +464,7 @@ class GuiBridge:
                               "verification_scope": "adapter", "reason": reason})
         # A rendered page and a native executable service are different evidence.
         ta_ok = self.providers["task_assignees"] is not None
-        tasks_ok = self.providers["tasks"] is not None
+        tasks_ok = self.providers["tasks"] is not None or self.providers["native_agents"] is not None
         for method, path, kind in [("GET", "/api/tasks", "read"), ("POST", "/api/tasks", "write"),
                                    ("GET", "/api/task-assignees", "read"),
                                    ("GET", "/api/agents/native/slots", "read"),
@@ -471,6 +474,7 @@ class GuiBridge:
             is_avail = (
                 tasks_ok if (method == "GET" and path == "/api/tasks")
                 else ta_ok if (method == "GET" and path == "/api/task-assignees")
+                else bool(self.providers["native_agents"]) if path.startswith("/api/agents/native/")
                 else False
             )
             endpoints.append({"method": method, "path": path, "kind": kind, "available": is_avail,
@@ -482,6 +486,19 @@ class GuiBridge:
             endpoints.append({"method": "GET", "path": "/api/tasks/{id}", "kind": "read", "available": True,
                               "provider": {"id": "task-master", "version": None}, "auth": "provider-session",
                               "runtime_verified": False, "verification_scope": "adapter", "reason": None})
+        native_bound = self.providers["native_agents"] is not None
+        for method, path, kind in (
+            ("GET", "/api/system/core-agents", "read"),
+            ("GET", "/api/system/core-agents/timeline", "read"),
+            ("POST", "/api/system/core-agents/{slot_id}/toggle", "action"),
+            ("GET", "/api/tasks/{task_id}", "read"),
+            ("POST", "/api/tasks/{task_id}/lease", "action"),
+        ):
+            endpoints.append({"method": method, "path": path, "kind": kind, "available": native_bound,
+                              "provider": {"id": "bach-native-asgi", "version": "native"} if native_bound else None,
+                              "auth": "provider-session+bach-device", "runtime_verified": False,
+                              "verification_scope": "adapter",
+                              "reason": None if native_bound else "native_provider_not_configured"})
         if self.providers["task_result"] is not None:
             endpoints.append({"method": "GET", "path": "/api/tasks/{id}/result", "kind": "read", "available": True,
                               "provider": {"id": "task-master", "version": None}, "auth": "provider-session",
@@ -532,9 +549,11 @@ class GuiBridge:
                 "modules": module_states, "module_sources": module_sources, "pages": pages, "endpoints": endpoints}
 
 
-def bridge_from_workspace(workspace: Path, *, gui_pins: tuple[str, str] | None = None) -> GuiBridge:
+def bridge_from_workspace(workspace: Path, *, gui_pins: tuple[str, str] | None = None,
+                          native_agents: Any | None = None) -> GuiBridge:
     """Host-supplied context only; requests cannot select paths or commands."""
     bridge = _bridge_core(workspace, gui_pins=gui_pins)
+    bridge.providers["native_agents"] = native_agents
     # Workspace-only read providers: independent of the optional plan/policy bridge configuration.
     if (workspace / "ocean.install.json").is_file():
         bridge.providers["catalog"] = lambda **kwargs: observe_catalog(workspace=workspace, **kwargs)
@@ -675,6 +694,30 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
         for variant in (path, path + "/"):
             app.router.routes.append(Route(variant, endpoint=Guarded(), methods=None))
 
+    def add_guarded_async(path, methods, endpoint):
+        """Keep auth before method dispatch while allowing an async ASGI provider."""
+        from inspect import isawaitable
+        from starlette.concurrency import run_in_threadpool
+        from starlette.routing import Route
+
+        allowed = {method.upper() for method in methods}
+
+        class GuardedAsync:
+            async def __call__(self, scope, receive, send):
+                request = Request(scope, receive)
+                result = await run_in_threadpool(require_auth, request)
+                if isawaitable(result):
+                    result = await result
+                if request.method not in allowed:
+                    response = JSONResponse({"detail": "method_not_allowed"}, status_code=405,
+                                            headers={"Allow": ", ".join(sorted(allowed)), "Cache-Control": "no-store"})
+                else:
+                    response = await endpoint(request)
+                await response(scope, receive, send)
+
+        for variant in (path, path + "/"):
+            app.router.routes.append(Route(variant, endpoint=GuardedAsync(), methods=None))
+
     def brand_route(request):
         return JSONResponse(dict(DEFAULT_BRAND), headers={"Cache-Control": "no-store"})
 
@@ -753,9 +796,10 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
     app.add_api_route("/api/decisions", make_route("policies", kind="decision"), methods=["GET"])
     _mount_governance(app, bridge, add_guarded, require_admin, JSONResponse)
 
-    def tasks_list_route(request):
+    async def tasks_list_route(request: Request):
         provider = bridge.providers["tasks"]
-        if provider is None:
+        native_provider = bridge.providers["native_agents"]
+        if provider is None and native_provider is None:
             return JSONResponse({"available": False, "reason": "Kein nativer Anbieter konfiguriert.",
                                  "runtime_verified": False}, status_code=503, headers={"Cache-Control": "no-store"})
         params = request.query_params
@@ -764,6 +808,18 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
         if not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 500 or not raw_offset.isdigit():
             return JSONResponse({"detail": "invalid_pagination"}, status_code=422, headers={"Cache-Control": "no-store"})
         try:
+            if native_provider is not None:
+                result = await native_provider.tasks(request, {
+                    "status": params.get("status", "nonterminal"),
+                    "assignment_group": params.get("assignment_group", "all"),
+                    "priority": params.get("priority", ""),
+                    "q": params.get("q", ""),
+                    "assigned_to": params.get("assigned_to", ""),
+                    "limit": raw_limit,
+                    "offset": raw_offset,
+                })
+                return JSONResponse(result.body, status_code=result.status_code,
+                                    headers={"Cache-Control": "no-store"})
             return JSONResponse(
                 provider(
                     status=params.get("status", "nonterminal"),
@@ -780,11 +836,21 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
             return JSONResponse({"available": False, "reason": str(exc)}, status_code=503,
                                 headers={"Cache-Control": "no-store"})
 
-    def task_detail_route(request):
+    async def task_detail_route(request: Request):
         raw = request.path_params.get("task_id", "")
         if not re.fullmatch(r"[+-]?\d{1,%d}" % USECASE_MAX_ID_DIGITS, raw) or int(raw) < 1:
             return JSONResponse({"detail": "invalid_task_id"}, status_code=422, headers={"Cache-Control": "no-store"})
         provider = bridge.providers["task_detail"]
+        native_provider = bridge.providers["native_agents"]
+        if native_provider is not None:
+            try:
+                result = await native_provider.task_detail(request, int(raw))
+                return JSONResponse(result.body, status_code=result.status_code,
+                                    headers={"Cache-Control": "no-store"})
+            except BridgeUnavailable:
+                return JSONResponse({"available": False, "reason": "native_provider_unavailable",
+                                     "runtime_verified": False}, status_code=503,
+                                    headers={"Cache-Control": "no-store"})
         if provider is None:
             return JSONResponse({"available": False, "reason": "source-not-in-composition"},
                                 status_code=503, headers={"Cache-Control": "no-store"})
@@ -794,7 +860,7 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
             return JSONResponse({"available": False, "reason": str(exc)}, status_code=503,
                                 headers={"Cache-Control": "no-store"})
 
-    add_guarded("/api/tasks/{task_id}", task_detail_route)
+    add_guarded_async("/api/tasks/{task_id}", {"GET"}, task_detail_route)
     add_guarded("/api/agent-studio/blueprints", inventory_route("blueprints", "Blueprints nicht lesbar"))
     add_guarded("/api/agenten/library", inventory_route("agent_library", "Agenten-Bibliothek nicht lesbar"))
 
@@ -818,13 +884,127 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
 
     add_guarded("/api/notes", notes_route)
     add_guarded("/api/denkarium", notes_route)
-    add_guarded("/api/tasks", tasks_list_route)
+    add_guarded_async("/api/tasks", {"GET"}, tasks_list_route)
 
-    # Native launch/task write adapters have no configured provider in this package.
-    # Auth still runs before 503; no action or write can reach an engine.
-    for method, path in (("GET", "/api/agents/native/slots"), ("GET", "/api/agents/native/tasks"),
-                         ("POST", "/api/agents/native/tasks"), ("POST", "/api/tasks")):
-        app.add_api_route(path, make_route("unconfigured-native"), methods=[method])
+    # Native task/worker routes require an explicitly injected BACH ASGI provider.
+    # It owns its own DeviceAuth middleware; the Ocean session check above is not
+    # treated as BACH authority. The injected adapter exposes only fixed routes.
+    async def native_route(request: Request, operation: str):
+        provider = bridge.providers["native_agents"]
+        if provider is None:
+            return JSONResponse({"available": False, "reason": "native_provider_not_configured",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            if operation == "slots":
+                response = await provider.slots(request)
+            elif operation == "tasks":
+                response = await provider.tasks(request, {
+                    key: request.query_params[key] for key in
+                    ("status", "assignment_group", "priority", "q", "assigned_to", "limit", "offset")
+                    if key in request.query_params
+                })
+            else:
+                try:
+                    payload = await request.json()
+                except ValueError:
+                    return JSONResponse({"detail": "invalid_action"}, status_code=422,
+                                        headers={"Cache-Control": "no-store"})
+                response = await provider.acquire_task_lease(request, payload)
+            return JSONResponse(response.body, status_code=response.status_code,
+                                headers={"Cache-Control": "no-store"})
+        except BridgeUnavailable:
+            return JSONResponse({"available": False, "reason": "native_provider_unavailable",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+
+    async def native_slots_route(request: Request):
+        return await native_route(request, "slots")
+
+    async def native_tasks_route(request: Request):
+        return await native_route(request, "tasks" if request.method == "GET" else "lease")
+
+    async def system_agents_route(request: Request):
+        provider = bridge.providers["native_agents"]
+        if provider is None:
+            return JSONResponse({"available": False, "reason": "native_provider_not_configured",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            response = await provider.slots(request)
+            return JSONResponse(response.body, status_code=response.status_code,
+                                headers={"Cache-Control": "no-store"})
+        except BridgeUnavailable:
+            return JSONResponse({"available": False, "reason": "native_provider_unavailable",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+
+    async def system_timeline_route(request: Request):
+        provider = bridge.providers["native_agents"]
+        if provider is None:
+            return JSONResponse({"available": False, "reason": "native_provider_not_configured",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            response = await provider.timeline(request)
+            return JSONResponse(response.body, status_code=response.status_code,
+                                headers={"Cache-Control": "no-store"})
+        except BridgeUnavailable:
+            return JSONResponse({"available": False, "reason": "native_provider_unavailable",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+
+    async def system_agent_toggle_route(request: Request):
+        provider = bridge.providers["native_agents"]
+        if provider is None:
+            return JSONResponse({"available": False, "reason": "native_provider_not_configured",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            payload = await request.json()
+        except ValueError:
+            return JSONResponse({"detail": "invalid_slot_toggle"}, status_code=422,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            response = await provider.toggle_slot(request, request.path_params.get("slot_id", ""), payload)
+            return JSONResponse(response.body, status_code=response.status_code,
+                                headers={"Cache-Control": "no-store"})
+        except BridgeUnavailable:
+            return JSONResponse({"available": False, "reason": "native_provider_unavailable",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+
+    async def acquire_task_lease_route(request: Request):
+        provider = bridge.providers["native_agents"]
+        if provider is None:
+            return JSONResponse({"available": False, "reason": "native_provider_not_configured",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            payload = await request.json()
+        except ValueError:
+            return JSONResponse({"detail": "invalid_lease_request"}, status_code=422,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            task_id = int(request.path_params["task_id"])
+            response = await provider.acquire_task_lease(request, payload, task_id=task_id)
+            return JSONResponse(response.body, status_code=response.status_code,
+                                headers={"Cache-Control": "no-store"})
+        except (ValueError, KeyError):
+            return JSONResponse({"detail": "invalid_task_id"}, status_code=422,
+                                headers={"Cache-Control": "no-store"})
+        except BridgeUnavailable:
+            return JSONResponse({"available": False, "reason": "native_provider_unavailable",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+
+    add_guarded_async("/api/system/core-agents", {"GET"}, system_agents_route)
+    add_guarded_async("/api/system/core-agents/timeline", {"GET"}, system_timeline_route)
+    add_guarded_async("/api/system/core-agents/{slot_id}/toggle", {"POST"}, system_agent_toggle_route)
+    add_guarded_async("/api/agents/native/slots", {"GET"}, native_slots_route)
+    add_guarded_async("/api/agents/native/tasks", {"GET", "POST"}, native_tasks_route)
+    add_guarded_async("/api/tasks/{task_id}/lease", {"POST"}, acquire_task_lease_route)
+    app.add_api_route("/api/tasks", make_route("unconfigured-native"), methods=["POST"])
 
 
 def _mount_governance(app: Any, bridge: GuiBridge, add_guarded: Callable, require_admin: Callable, json_response: Any) -> None:

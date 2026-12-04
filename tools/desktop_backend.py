@@ -14,6 +14,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -196,7 +197,25 @@ def _stop_owned_runtime(workspace: Path, instance_id: str) -> None:
             raise DesktopRuntimeError("Die eigene Ocean-Instanz konnte nicht bestätigt beendet werden.")
 
 
-def _serve(workspace: Path, resources: Path) -> None:
+def _parent_exit_signal() -> threading.Event:
+    closed = threading.Event()
+
+    def watch_pipe() -> None:
+        try:
+            while os.read(sys.stdin.fileno(), 4096):
+                pass
+        except OSError:
+            pass
+        finally:
+            closed.set()
+
+    threading.Thread(target=watch_pipe, name="desktop-stdin", daemon=True).start()
+    return closed
+
+
+def _serve(workspace: Path, resources: Path, parent_closed: threading.Event) -> None:
+    if parent_closed.is_set():
+        return
     if resources != Path(__file__).resolve().parent:
         raise DesktopRuntimeError("Ocean wurde außerhalb seiner installierten Paketressourcen gestartet.")
     if Path(sys.executable).resolve(strict=True) != _package_path(resources, "python/python.exe"):
@@ -217,12 +236,16 @@ def _serve(workspace: Path, resources: Path) -> None:
     with _start_lock(state):
         try:
             with contextlib.redirect_stdout(sys.stderr):
+                if parent_closed.is_set():
+                    return
                 if (workspace / INSTALL_STATE).is_file():
                     result = start_installed_runtime(workspace, host="127.0.0.1", health_timeout=HEALTH_TIMEOUT)
                     if result.get("reused") is not False:
                         raise DesktopRuntimeError("Dieser Ocean-Workspace läuft bereits außerhalb der Desktop-App.")
                 else:
                     options = _prepare_package(resources, state, git)
+                    if parent_closed.is_set():
+                        return
                     with socket.socket() as reservation:
                         reservation.bind(("127.0.0.1", 0))
                         port = reservation.getsockname()[1]
@@ -240,10 +263,10 @@ def _serve(workspace: Path, resources: Path) -> None:
                     or not parsed.port or parsed.path or parsed.query or parsed.fragment
                 ):
                     raise DesktopRuntimeError("Ocean hat keine eigene erreichbare Loopback-Instanz gemeldet.")
-            print(json.dumps({"schema": SCHEMA, "status": "ready", "origin": origin}),
-                  file=reply_stream, flush=True)
-            while sys.stdin.buffer.read(4096):
-                pass
+            if not parent_closed.is_set():
+                print(json.dumps({"schema": SCHEMA, "status": "ready", "origin": origin}),
+                      file=reply_stream, flush=True)
+                parent_closed.wait()
         finally:
             if instance_id is not None:
                 with contextlib.redirect_stdout(sys.stderr):
@@ -261,7 +284,7 @@ def main() -> int:
         workspace = args.workspace.resolve(strict=False)
         if workspace != args.workspace:
             raise DesktopRuntimeError("Der Ocean-Workspace darf nicht umgeleitet sein.")
-        _serve(workspace, args.resources.resolve(strict=True))
+        _serve(workspace, args.resources.resolve(strict=True), _parent_exit_signal())
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Ocean-Desktop-Laufzeit: {error}", file=sys.stderr)
         return 1

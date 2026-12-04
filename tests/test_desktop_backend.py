@@ -1,5 +1,6 @@
 """Ownership checks for the packaged desktop backend bridge."""
 import json
+import threading
 
 import pytest
 
@@ -24,3 +25,10 @@ def test_stop_requires_the_original_instance(tmp_path, monkeypatch, recorded_ins
         with pytest.raises(desktop_backend.DesktopRuntimeError, match="fremde Ocean-Instanz"):
             desktop_backend._stop_owned_runtime(tmp_path, "owned-instance")
         assert not calls
+
+def test_closed_desktop_pipe_skips_workspace_creation(tmp_path):
+    closed = threading.Event()
+    closed.set()
+    workspace = tmp_path / "workspace"
+    desktop_backend._serve(workspace, tmp_path, closed)
+    assert not list(tmp_path.iterdir())

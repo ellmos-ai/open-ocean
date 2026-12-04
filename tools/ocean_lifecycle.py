@@ -946,7 +946,10 @@ def _bootstrap_bach_database(
 
     App.db owns BACH's schema and migration initialization. Run it in the
     provider's isolated interpreter against a same-volume staging path, then
-    publish with a no-replace hard link. Existing databases are never opened.
+    publish with a no-replace hard link. A new workspace starts without any
+    repository authority. Record that fact before publishing its database so
+    explicit result-only tasks can use BACH's existing admission checks.
+    Existing databases and repository registries are never overwritten.
     """
     final_path = _workspace_owned_path(workspace_root, data_root / "bach.db", "BACH database")
     try:
@@ -960,6 +963,7 @@ def _bootstrap_bach_database(
 
     staging_dir: Path | None = None
     published = False
+    new_registry: tuple[Path, Path] | None = None
     try:
         staging_dir = Path(tempfile.mkdtemp(prefix=".bach-db-bootstrap-", dir=data_root))
         _workspace_owned_path(workspace_root, staging_dir, "BACH-Datenbank-Staging")
@@ -1026,6 +1030,10 @@ with sqlite3.connect(uri, uri=True) as conn:
             if sidecar.exists():
                 raise LifecycleError("Die isolierte BACH-Datenbank besitzt noch offene SQLite-Seitendateien.")
         _workspace_owned_path(workspace_root, final_path, "BACH database")
+        if runtime_env.get("BACH_MODE") == "isolated":
+            if final_path.exists():
+                raise LifecycleError("Die BACH-Datenbank wurde während der Erstinitialisierung anderweitig angelegt.")
+            new_registry = _publish_empty_bach_worker_registry(workspace_root, staging_dir, runtime_env)
         try:
             os.link(staged_path, final_path)
         except FileExistsError:
@@ -1034,6 +1042,22 @@ with sqlite3.connect(uri, uri=True) as conn:
             raise LifecycleError("Die neue BACH-Datenbank konnte nicht atomar ohne Überschreiben veröffentlicht werden.") from exc
         published = True
     except BaseException:
+        if new_registry is not None and not published:
+            staged_registry, final_registry = new_registry
+            try:
+                database_committed = False
+                with contextlib.suppress(FileNotFoundError):
+                    database_committed = os.path.samestat(staged_path.stat(), final_path.lstat())
+                if not database_committed and os.path.samestat(staged_registry.stat(), final_registry.lstat()):
+                    final_registry.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                warnings.warn(
+                    "Die neue leere BACH-Repo-Registry konnte nach fehlgeschlagenem Erststart nicht bereinigt werden.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         if staging_dir is not None:
             try:
                 shutil.rmtree(staging_dir)
@@ -1054,6 +1078,42 @@ with sqlite3.connect(uri, uri=True) as conn:
                 ) from exc
             raise LifecycleError("Das temporäre BACH-Datenbank-Staging konnte nicht bereinigt werden.") from exc
     return published
+
+
+def _publish_empty_bach_worker_registry(
+    workspace: Path, staging_dir: Path, runtime_env: dict[str, str],
+) -> tuple[Path, Path] | None:
+    """Prepare BACH's private registry without enrolling repositories or tasks."""
+    home = _workspace_owned_path(workspace, workspace / "state" / "home", "BACH-Profil")
+    if any(runtime_env.get(key) != str(home) for key in ("HOME", "USERPROFILE")):
+        raise LifecycleError("Die BACH-Repo-Registry ist nicht an das isolierte Profil gebunden.")
+    directory = _workspace_owned_path(workspace, home / ".bach", "BACH-Repo-Registry")
+    registry = _workspace_owned_path(workspace, directory / "worker_repo_registry.v1.json", "BACH-Repo-Registry")
+    if registry.exists():
+        return None
+    try:
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            if os.name == "nt":
+                _restrict_to_current_user_windows(directory)
+        _workspace_owned_path(workspace, registry, "BACH-Repo-Registry")
+        info = directory.stat()
+        if not stat.S_ISDIR(info.st_mode) or (
+            os.name != "nt" and (info.st_mode & 0o077 or info.st_uid != os.getuid())
+        ):
+            raise LifecycleError("Das lokale Verzeichnis der BACH-Repo-Registry ist nicht eigentümergeschützt.")
+        staged = staging_dir / registry.name
+        _write_json_private(staged, {"schema": "bach.worker-repo-registry.v1", "repositories": {}, "tasks": {}})
+        try:
+            os.link(staged, registry)
+        except FileExistsError:
+            return None
+    except OSError as exc:
+        raise LifecycleError("Die leere BACH-Repo-Registry konnte nicht ohne Überschreiben angelegt werden.") from exc
+    return staged, registry
 
 
 def _workspace_owned_path(workspace_root: Path, path: Path, label: str) -> Path:

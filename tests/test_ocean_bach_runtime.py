@@ -264,15 +264,76 @@ def test_bach_database_bootstrap_leaves_existing_database_untouched(tmp_path, mo
     db_path = data_root / "bach.db"
     db_path.write_bytes(b"existing-user-db-sentinel")
     before = db_path.read_bytes()
+    home = workspace / "state" / "home"
+    home.mkdir()
 
     assert lifecycle._bootstrap_bach_database(
         python_executable=Path(sys.executable),
         workspace_root=workspace,
         system_root=workspace / "modules" / "bach" / "system",
         data_root=data_root,
-        runtime_env={"BACH_DB": str(db_path)},
+        runtime_env={"BACH_DB": str(db_path), "BACH_MODE": "isolated", "HOME": str(home), "USERPROFILE": str(home)},
     ) is False
     assert db_path.read_bytes() == before
+    assert not (home / ".bach" / "worker_repo_registry.v1.json").exists()
+    assert not list(data_root.glob(".bach-db-bootstrap-*"))
+
+
+@pytest.mark.parametrize("existing_registry, fail_publication", [(False, False), (True, False), (False, True)])
+def test_fresh_isolated_bach_bootstraps_empty_worker_registry(
+    tmp_path, monkeypatch, existing_registry, fail_publication,
+):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    data_root.mkdir(parents=True)
+    system_root = workspace / "modules" / "bach" / "system"
+    system_root.mkdir(parents=True)
+    home = workspace / "state" / "home"
+    home.mkdir()
+    registry = home / ".bach" / "worker_repo_registry.v1.json"
+    db_path = data_root / "bach.db"
+    if existing_registry:
+        registry.parent.mkdir(mode=0o700)
+        registry.write_bytes(b"existing-registry-sentinel")
+
+    def create_staged_db(*args, **kwargs):
+        staged = Path(kwargs["env"]["BACH_DB"])
+        staged.write_bytes(b"fresh-staged-bach-db")
+        return subprocess.CompletedProcess(args[0], 0, "", "")
+
+    def publish(source, target):
+        if target == db_path and fail_publication:
+            raise OSError("synthetic database publish failure")
+        return native_link(source, target)
+
+    native_link = os.link
+    monkeypatch.setattr(lifecycle.os, "link", publish)
+    monkeypatch.setattr(lifecycle, "_restrict_to_current_user_windows", lambda _path: None)
+    monkeypatch.setattr(lifecycle.subprocess, "run", create_staged_db)
+
+    def bootstrap():
+        return lifecycle._bootstrap_bach_database(
+            python_executable=Path(sys.executable),
+            workspace_root=workspace,
+            system_root=system_root,
+            data_root=data_root,
+            runtime_env={"BACH_DB": str(db_path), "BACH_MODE": "isolated", "HOME": str(home), "USERPROFILE": str(home)},
+        )
+
+    if fail_publication:
+        with pytest.raises(LifecycleError, match="atomar ohne Überschreiben"):
+            bootstrap()
+        assert not db_path.exists()
+        assert not registry.exists()
+    else:
+        assert bootstrap() is True
+        if existing_registry:
+            assert registry.read_bytes() == b"existing-registry-sentinel"
+        else:
+            assert json.loads(registry.read_text(encoding="utf-8")) == {
+                "schema": "bach.worker-repo-registry.v1", "repositories": {}, "tasks": {},
+            }
+        assert db_path.read_bytes() == b"fresh-staged-bach-db"
     assert not list(data_root.glob(".bach-db-bootstrap-*"))
 
 

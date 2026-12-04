@@ -1000,7 +1000,7 @@ def _runtime_spec_for_provider(
     raise LifecycleError(f"Für runtime.host {provider.id!r} ist noch kein OCEAN-Laufzeitadapter registriert.")
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _read_json(path: Path, *, missing: dict[str, Any] | None = None) -> dict[str, Any]:
     for attempt in range(JSON_READ_ATTEMPTS):
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
@@ -1014,6 +1014,8 @@ def _read_json(path: Path) -> dict[str, Any]:
             # Retry only that transient condition; all other read/JSON failures stay closed.
             time.sleep(JSON_READ_RETRY_SECONDS)
         except (OSError, json.JSONDecodeError) as exc:
+            if missing is not None and isinstance(exc, FileNotFoundError):
+                return missing
             raise LifecycleError(
                 f"Lokaler OCEAN-Status ist nicht lesbar: {path}: {exc}", exit_code=3
             ) from exc
@@ -1489,6 +1491,7 @@ def up_from_paths(
         "recorded_at": _now(),
         "workspace": str(workspace.resolve(strict=False)),
         "binding": new_install_binding(),
+        "runtime_launch": {"host": host, "port": port},
         "plan": plan,
         "projection": {"manifest": str(manifest_path), "lock": str(lock_path)},
     }
@@ -1549,7 +1552,20 @@ def start_installed_runtime(
     if not isinstance(components, list):
         raise LifecycleError("Der installierte OCEAN-Stand enthält keine Komponentenauflösung.", exit_code=3)
 
-    previous_spec = _read_json(workspace / RUNTIME_SPEC)
+    install_binding = binding_for_runtime(install, install_bytes, workspace)
+    runtime_launch = install.get("runtime_launch")
+    readiness = plan.get("readiness") or {}
+    # An initial start can fail before the supervisor writes a runtime spec.
+    # Reuse the saved endpoint only from a complete, locally bound installation.
+    recovery_spec = None
+    if (
+        install_binding is not None
+        and isinstance(runtime_launch, dict)
+        and readiness.get("full_composition") is True
+        and not readiness.get("required_components_missing")
+    ):
+        recovery_spec = {"bind": runtime_launch}
+    previous_spec = _read_json(workspace / RUNTIME_SPEC, missing=recovery_spec)
     previous_env = previous_spec.get("env") or {}
     bind = previous_spec.get("bind") if isinstance(previous_spec.get("bind"), dict) else {}
     selected_host = host or str(bind.get("host") or previous_env.get("ELLMOS_CORE_HOST") or "127.0.0.1")
@@ -1593,7 +1609,7 @@ def start_installed_runtime(
         host=selected_host,
         port=selected_port,
         startup_timeout=health_timeout,
-        install_binding=binding_for_runtime(install, install_bytes, workspace),
+        install_binding=install_binding,
     )
     return {
         "schema": "ellmos.open-ocean-lifecycle-start.v1",
@@ -1610,7 +1626,7 @@ def start_installed_runtime(
 
 def status_for_workspace(workspace: Path) -> dict[str, Any]:
     install = _read_json(workspace / INSTALL_STATE)
-    runtime = _read_json(workspace / RUNTIME_STATE)
+    runtime = _read_json(workspace / RUNTIME_STATE, missing={})
     control_status = "stopped"
     if runtime.get("status") == "running":
         try:

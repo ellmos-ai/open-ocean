@@ -166,3 +166,57 @@ def test_installed_start_reuses_binding_but_does_not_rebind_old_or_foreign_recei
     (workspace / "ocean.install.json").write_bytes(old_raw)
     lifecycle.start_installed_runtime(workspace)
     assert observed["install_binding"] is None
+
+
+def test_initial_launch_failure_can_resume_the_same_bound_install(tmp_path, monkeypatch):
+    monkeypatch.setattr(binding_module.platform, "node", lambda: HOST)
+    monkeypatch.setattr(lifecycle, "_assert_runtime_start_available", lambda *args, **kwargs: None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    manifest = workspace / "sovereign.manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    transaction = {"components": []}
+    monkeypatch.setattr(lifecycle, "run_transaction", lambda **kwargs: transaction)
+    monkeypatch.setattr(lifecycle, "lifecycle_plan", lambda result: {
+        "composition": {"id": "fixture"},
+        "readiness": {"full_composition": True, "required_components_missing": []},
+        "transaction": result,
+    })
+    provider = RuntimeProvider("bach", "module:bach", tmp_path, {}, None, {})
+    monkeypatch.setattr(lifecycle, "select_runtime_provider", lambda components: provider)
+    monkeypatch.setattr(lifecycle, "write_runtime_projection", lambda *args: (manifest, tmp_path / "lock"))
+    attempts = []
+
+    def fake_start(*args, host, port, install_binding, **kwargs):
+        attempts.append((host, port, install_binding))
+        if len(attempts) == 1:
+            raise lifecycle.LifecycleError("simulated bootstrap failure")
+        return {"status": "running", "runtime_url": f"http://{host}:{port}"}
+
+    monkeypatch.setattr(lifecycle, "start_runtime", fake_start)
+    with pytest.raises(lifecycle.LifecycleError, match="simulated bootstrap failure"):
+        lifecycle.up_from_paths(
+            bundles_root=tmp_path,
+            system_manifest=tmp_path / "system.json",
+            modules_catalog=tmp_path / "modules.json",
+            skills_registry=tmp_path / "skills.json",
+            workspace=workspace,
+            host="127.0.0.1",
+            port=8812,
+        )
+
+    receipt = workspace / lifecycle.INSTALL_STATE
+    original = receipt.read_bytes()
+    assert not (workspace / lifecycle.RUNTIME_SPEC).exists()
+    assert lifecycle.status_for_workspace(workspace)["runtime"]["control"] == "stopped"
+    started = lifecycle.start_installed_runtime(workspace)
+    assert started["runtime"]["url"] == "http://127.0.0.1:8812"
+    assert attempts[0] == attempts[1]
+    assert receipt.read_bytes() == original
+
+    foreign = json.loads(original)
+    foreign["binding"]["host_id"] = "OTHER-HOST"
+    receipt.write_text(json.dumps(foreign), encoding="utf-8")
+    with pytest.raises(lifecycle.LifecycleError, match="ocean.runtime-spec.json"):
+        lifecycle.start_installed_runtime(workspace)
+    assert len(attempts) == 2

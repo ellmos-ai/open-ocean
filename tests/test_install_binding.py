@@ -113,13 +113,13 @@ def test_up_writer_persists_binding_and_passes_exact_receipt_hash_to_runtime(tmp
 
     def fake_start(*args, **kwargs):
         observed.update(kwargs)
-        return {"status": "running", "runtime_url": "http://127.0.0.1:8800"}
+        return {"status": "running", "instance_id": "fixture-runtime", "runtime_url": "http://127.0.0.1:8800"}
 
     monkeypatch.setattr(lifecycle, "start_runtime", fake_start)
     workspace = tmp_path / "ws"
     modules_catalog = tmp_path / "modules.json"
     modules_catalog.write_text('{"modules": []}', encoding="utf-8")
-    lifecycle.up_from_paths(
+    result = lifecycle.up_from_paths(
         bundles_root=tmp_path,
         system_manifest=tmp_path / "system.json",
         modules_catalog=modules_catalog,
@@ -129,6 +129,7 @@ def test_up_writer_persists_binding_and_passes_exact_receipt_hash_to_runtime(tmp
         port=8800,
     )
 
+    assert result["runtime"]["instance_id"] == "fixture-runtime"
     receipt_bytes = (workspace / "ocean.install.json").read_bytes()
     install = json.loads(receipt_bytes)
     assert install["binding"]["host_id"] == HOST
@@ -157,7 +158,7 @@ def test_installed_start_reuses_binding_but_does_not_rebind_old_or_foreign_recei
 
     def fake_start(*args, **kwargs):
         observed.update(kwargs)
-        return {"status": "running", "runtime_url": "http://127.0.0.1:8800"}
+        return {"status": "running", "instance_id": "fixture-runtime", "runtime_url": "http://127.0.0.1:8800"}
 
     monkeypatch.setattr(lifecycle, "start_runtime", fake_start)
     lifecycle.start_installed_runtime(workspace)
@@ -195,7 +196,7 @@ def test_initial_launch_failure_can_resume_the_same_bound_install(tmp_path, monk
         attempts.append((host, port, install_binding))
         if len(attempts) == 1:
             raise lifecycle.LifecycleError("simulated bootstrap failure")
-        return {"status": "running", "runtime_url": f"http://{host}:{port}"}
+        return {"status": "running", "instance_id": "fixture-runtime", "runtime_url": f"http://{host}:{port}"}
 
     monkeypatch.setattr(lifecycle, "start_runtime", fake_start)
     with pytest.raises(lifecycle.LifecycleError, match="simulated bootstrap failure"):

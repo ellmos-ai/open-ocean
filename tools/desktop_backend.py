@@ -1,0 +1,271 @@
+"""Own the bundled Windows Ocean runtime for the lifetime of the desktop application.
+
+The native desktop shell opens this packaged entry point with a private workspace
+and holds its stdin pipe. It consumes one readiness message from stdout.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from tools.ocean_lifecycle import (
+    INSTALL_STATE,
+    RUNTIME_STATE,
+    LifecycleError,
+    _read_json,
+    _start_lock,
+    down_for_workspace,
+    start_installed_runtime,
+    up_from_paths,
+)
+
+SCHEMA = "ellmos.ocean-desktop-runtime.v1"
+RESOURCE_SCHEMA = "ellmos.ocean-desktop-resources.v1"
+INPUT_FILES = (
+    "bindings.template.json",
+    "gui.zip",
+    "modules.template.json",
+    "skills/registry/components.json",
+    "source-pins.json",
+    "system.json",
+)
+HEALTH_TIMEOUT = 120.0
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _package_path(root: Path, relative_path: str) -> Path:
+    path = (root / relative_path).resolve(strict=True)
+    if not path.is_relative_to(root) or path == root:
+        raise LifecycleError(f"Paketressource liegt außerhalb der Installation: {relative_path}.")
+    return path
+
+
+def _configure_environment(resources: Path, state: Path) -> Path:
+    """Give child processes only the package Git and per-user scratch configuration."""
+    git = _package_path(resources, "git/cmd/git.exe")
+    windows = Path(os.environ["SYSTEMROOT"])
+    environment = {
+        key: os.environ[key]
+        for key in ("SYSTEMROOT", "WINDIR", "USERNAME", "USERDOMAIN", "COMSPEC")
+        if key in os.environ
+    }
+    folders = {
+        "HOME": state / "profile",
+        "USERPROFILE": state / "profile",
+        "APPDATA": state / "profile" / "AppData" / "Roaming",
+        "LOCALAPPDATA": state / "profile" / "AppData" / "Local",
+        "TEMP": state / "temp",
+        "TMP": state / "temp",
+    }
+    config = state / "package.gitconfig"
+    for path in (*folders.values(), config):
+        if path.resolve(strict=False) != path:
+            raise LifecycleError("Lokaler Ocean-Datenpfad darf nicht umgeleitet sein.")
+    for path in set(folders.values()):
+        path.mkdir(parents=True, exist_ok=True)
+    environment.update({key: str(path) for key, path in folders.items()})
+    environment.update({
+        "PATH": os.pathsep.join(map(str, (git.parent, windows / "System32", windows))),
+        "PATHEXT": ".EXE;.COM;.CMD;.BAT",
+        "GIT_CONFIG_GLOBAL": str(config),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
+    })
+    os.environ.clear()
+    os.environ.update(environment)
+    return git
+
+
+def _git(git: Path, cwd: Path, *args: str) -> str:
+    outcome = subprocess.run(
+        [str(git), "-C", str(cwd), *args],
+        capture_output=True, check=False, encoding="utf-8",
+        errors="replace", timeout=35,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if outcome.returncode:
+        raise LifecycleError(f"Paketquelle konnte nicht geprüft oder vorbereitet werden ({args[0]}).")
+    return outcome.stdout.strip()
+
+
+def _prepare_package(resources: Path, state: Path, git: Path) -> dict:
+    composition = _package_path(resources, "composition")
+    index = _read_json(_package_path(composition, "desktop-runtime.json"))
+    if index.get("schema") != RESOURCE_SCHEMA:
+        raise LifecycleError("Das installierte Ocean-Paket enthält keinen unterstützten Ressourcenindex.")
+    input_hashes = index.get("input_sha256")
+    if not isinstance(input_hashes, dict) or set(input_hashes) != set(INPUT_FILES):
+        raise LifecycleError("Der Ressourcenindex enthält keine vollständige Prüfsummenliste.")
+    for name in INPUT_FILES:
+        if _sha256(_package_path(composition, name)) != input_hashes[name]:
+            raise LifecycleError(f"Prüfsumme der Ocean-Paketressource weicht ab: {name}.")
+
+    ocean_repo = _package_path(resources, "ocean")
+    recipe = _package_path(composition, "recipe")
+    bach = _package_path(composition, "bach")
+    if any(_git(git, repo, "rev-parse", "HEAD") != index.get(name)
+           for repo, name in ((ocean_repo, "ocean_commit"), (recipe, "recipe_commit"),
+                              (bach, "bach_commit"))):
+        raise LifecycleError("Eine Ocean-Paketquelle weicht vom Ressourcenindex ab.")
+
+    catalog = _read_json(composition / "modules.template.json")
+    bindings = _read_json(composition / "bindings.template.json")
+    entries = catalog.get("modules")
+    rows = {item["id"]: item for item in entries} if isinstance(entries, list) else {}
+    if not isinstance(entries, list) or len(rows) != len(entries):
+        raise LifecycleError("Der Modulkatalog des Ocean-Pakets enthält doppelte oder fehlende Einträge.")
+    bach_source = rows["bach"]["source_of_truth"]
+    bach_binding = bindings["bindings"]["module:bach"]
+    if (
+        bach_source.get("repository") != "bundled-source:bach"
+        or bach_binding.get("repository") != "bundled-source:bach"
+        or bach_binding.get("commit") != index["bach_commit"]
+        or rows["bach"].get("commit_sha") != index["bach_commit"]
+    ):
+        raise LifecycleError("Der BACH-Modulkatalog stimmt nicht mit der gelieferten Bindung überein.")
+    bach_source["repository"] = bach.as_uri()
+    bach_binding["repository"] = bach.as_uri()
+    bindings.pop("content_hash", None)
+    canonical = json.dumps(bindings, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    bindings["content_hash"] = hashlib.sha256(canonical).hexdigest()
+
+    local_gitconfig = state / "package.gitconfig"
+    if local_gitconfig.resolve(strict=False) != local_gitconfig:
+        raise LifecycleError("Der Ocean-Paket-Gitpfad darf nicht umgeleitet sein.")
+    local_gitconfig.write_text("", encoding="utf-8")
+    mirrors = index.get("public_module_pins")
+    if not isinstance(mirrors, dict) or not mirrors:
+        raise LifecycleError("Der Ressourcenindex enthält keine lokalen Modulquellen.")
+    for module_id, sha in mirrors.items():
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", module_id):
+            raise LifecycleError("Ungültige Modulkennung im Paketindex.")
+        mirror = _package_path(composition, f"module-mirrors/{module_id}")
+        row = rows[module_id]
+        if _git(git, mirror, "rev-parse", "HEAD") != sha or row.get("commit_sha") != sha:
+            raise LifecycleError(f"Modulquelle und Paketindex weichen ab: {module_id}.")
+        remote = row["source_of_truth"]["repository"]
+        origin = urlsplit(remote)
+        if (
+            origin.scheme != "https" or origin.netloc != "github.com" or origin.query or origin.fragment
+            or not re.fullmatch(r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", origin.path)
+        ):
+            raise LifecycleError(f"Ungültige öffentliche Modulquelle: {module_id}.")
+        _git(git, state, "config", "--file", str(local_gitconfig), "--add",
+             f"url.{mirror.as_uri()}.insteadOf", remote)
+
+    catalog_path = state / "modules.catalog.json"
+    bindings_path = state / "component-bindings.json"
+    for path, content in ((catalog_path, catalog), (bindings_path, bindings)):
+        if path.resolve(strict=False) != path:
+            raise LifecycleError("Die lokale Ocean-Komposition darf nicht umgeleitet sein.")
+        path.write_text(json.dumps(content, ensure_ascii=False) + "\n", encoding="utf-8")
+    # The GUI source commit is independently checked by the existing archive
+    # verifier and matched to BACH's pinned kit manifest during up.
+    return {
+        "bundles_root": recipe,
+        "system_manifest": composition / "system.json",
+        "modules_catalog": catalog_path,
+        "skills_registry": composition / "skills" / "registry" / "components.json",
+        "component_bindings": bindings_path,
+        "source_pins": composition / "source-pins.json",
+        "gui_archive": composition / "gui.zip",
+        "gui_source_commit": index["gui_source_commit"],
+        "gui_archive_sha256": input_hashes["gui.zip"],
+    }
+
+
+def _stop_owned_runtime(workspace: Path, instance_id: str) -> None:
+    with _start_lock(workspace):
+        state = _read_json(workspace / RUNTIME_STATE)
+        if state.get("instance_id") != instance_id:
+            raise LifecycleError("Die Desktop-App darf eine fremde Ocean-Instanz nicht beenden.")
+        if state.get("status") != "stopped" and not down_for_workspace(workspace).get("stopped"):
+            raise LifecycleError("Die eigene Ocean-Instanz konnte nicht bestätigt beendet werden.")
+
+
+def _serve(workspace: Path, resources: Path) -> None:
+    if resources != Path(__file__).resolve().parent:
+        raise LifecycleError("Ocean wurde außerhalb seiner installierten Paketressourcen gestartet.")
+    if Path(sys.executable).resolve(strict=True) != _package_path(resources, "python/python.exe"):
+        raise LifecycleError("Ocean benötigt seinen mitgelieferten Python-Interpreter.")
+    if workspace == resources or workspace.is_relative_to(resources):
+        raise LifecycleError("Ocean benötigt einen eigenen lokalen Benutzerdatenordner.")
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    state = workspace.with_name(workspace.name + "-desktop")
+    if state.resolve(strict=False) != state:
+        raise LifecycleError("Der lokale Ocean-Desktop-Datenpfad darf nicht umgeleitet sein.")
+    reply_stream = sys.stdout
+    instance_id = None
+    with _start_lock(state):
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                git = _configure_environment(resources, state)
+                if (workspace / INSTALL_STATE).is_file():
+                    result = start_installed_runtime(workspace, host="127.0.0.1", health_timeout=HEALTH_TIMEOUT)
+                    if result.get("reused") is not False:
+                        raise LifecycleError("Dieser Ocean-Workspace läuft bereits außerhalb der Desktop-App.")
+                else:
+                    options = _prepare_package(resources, state, git)
+                    with socket.socket() as reservation:
+                        reservation.bind(("127.0.0.1", 0))
+                        port = reservation.getsockname()[1]
+                    result = up_from_paths(
+                        workspace=workspace, host="127.0.0.1", port=port,
+                        health_timeout=HEALTH_TIMEOUT, **options,
+                    )
+                runtime = result["runtime"]
+                instance_id = runtime["instance_id"]
+                origin = runtime["url"]
+                parsed = urlsplit(origin)
+                if (
+                    runtime.get("status") != "running" or runtime.get("health") != "ok"
+                    or parsed.scheme != "http" or parsed.netloc != f"127.0.0.1:{parsed.port}"
+                    or not parsed.port or parsed.path or parsed.query or parsed.fragment
+                ):
+                    raise LifecycleError("Ocean hat keine eigene erreichbare Loopback-Instanz gemeldet.")
+            print(json.dumps({"schema": SCHEMA, "status": "ready", "origin": origin}),
+                  file=reply_stream, flush=True)
+            while sys.stdin.buffer.read(4096):
+                pass
+        finally:
+            if instance_id is not None:
+                with contextlib.redirect_stdout(sys.stderr):
+                    _stop_owned_runtime(workspace, instance_id)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Startet die lokale Laufzeit der Ocean-Desktop-App.")
+    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--resources", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if not args.workspace.is_absolute() or not args.resources.is_absolute():
+            raise LifecycleError("Ocean-Desktop-Pfade müssen absolut sein.")
+        workspace = args.workspace.resolve(strict=False)
+        if workspace != args.workspace:
+            raise LifecycleError("Der Ocean-Workspace darf nicht umgeleitet sein.")
+        _serve(workspace, args.resources.resolve(strict=True))
+    except (LifecycleError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"Ocean-Desktop-Laufzeit: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -122,6 +123,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
     monkeypatch.setattr(lifecycle, "verify_installed_gui", verify)
     monkeypatch.setattr(lifecycle, "verify_bound_provider", lambda path, binding: binding["verification"])
     monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
+    monkeypatch.setattr(lifecycle, "_bootstrap_bach_database", lambda **_: False)
     spec = _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123)
 
     assert calls == [(gui_root, "a" * 40, "b" * 64)]
@@ -182,6 +184,160 @@ def test_bach_state_paths_reject_workspace_symlink_escape(tmp_path, monkeypatch)
 
     with pytest.raises(LifecycleError, match="außerhalb des isolierten Workspace"):
         _workspace_owned_path(workspace, redirected, "BACH database")
+
+
+def test_bach_database_bootstrap_leaves_existing_database_untouched(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    data_root.mkdir(parents=True)
+    db_path = data_root / "bach.db"
+    db_path.write_bytes(b"existing-user-db-sentinel")
+    before = db_path.read_bytes()
+
+    assert lifecycle._bootstrap_bach_database(
+        python_executable=Path(sys.executable),
+        workspace_root=workspace,
+        system_root=workspace / "modules" / "bach" / "system",
+        data_root=data_root,
+        runtime_env={"BACH_DB": str(db_path)},
+    ) is False
+    assert db_path.read_bytes() == before
+    assert not list(data_root.glob(".bach-db-bootstrap-*"))
+
+
+def test_bach_database_bootstrap_rejects_non_regular_existing_path(tmp_path):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    data_root.mkdir(parents=True)
+    (data_root / "bach.db").mkdir()
+
+    with pytest.raises(LifecycleError, match="keine reguläre Datei"):
+        lifecycle._bootstrap_bach_database(
+            python_executable=Path(sys.executable),
+            workspace_root=workspace,
+            system_root=workspace / "modules" / "bach" / "system",
+            data_root=data_root,
+            runtime_env={"BACH_DB": str(data_root / "bach.db")},
+        )
+
+
+def test_bach_database_bootstrap_failure_cleans_staging_and_publishes_nothing(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    data_root.mkdir(parents=True)
+    system_root = workspace / "modules" / "bach" / "system"
+    system_root.mkdir(parents=True)
+
+    def fail_bootstrap(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 17, "", "synthetic bootstrap failure")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", fail_bootstrap)
+    with pytest.raises(LifecycleError, match="synthetic bootstrap failure"):
+        lifecycle._bootstrap_bach_database(
+            python_executable=Path(sys.executable),
+            workspace_root=workspace,
+            system_root=system_root,
+            data_root=data_root,
+            runtime_env={"BACH_DB": str(data_root / "bach.db")},
+        )
+    assert not (data_root / "bach.db").exists()
+    assert not list(data_root.glob(".bach-db-bootstrap-*"))
+
+
+def test_bach_database_bootstrap_cleanup_warning_preserves_original_failure(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    data_root.mkdir(parents=True)
+    system_root = workspace / "modules" / "bach" / "system"
+    system_root.mkdir(parents=True)
+    monkeypatch.setattr(
+        lifecycle.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 17, "", "synthetic bootstrap failure"),
+    )
+    real_rmtree = lifecycle.shutil.rmtree
+
+    def cleanup_then_report_error(path):
+        real_rmtree(path)
+        raise OSError("synthetic cleanup warning")
+
+    monkeypatch.setattr(lifecycle.shutil, "rmtree", cleanup_then_report_error)
+    with pytest.warns(RuntimeWarning, match="ursprüngliche Fehler bleibt maßgeblich"):
+        with pytest.raises(LifecycleError, match="synthetic bootstrap failure"):
+            lifecycle._bootstrap_bach_database(
+                python_executable=Path(sys.executable),
+                workspace_root=workspace,
+                system_root=system_root,
+                data_root=data_root,
+                runtime_env={"BACH_DB": str(data_root / "bach.db")},
+            )
+    assert not list(data_root.glob(".bach-db-bootstrap-*"))
+    assert not (data_root / "bach.db").exists()
+
+
+def test_bach_database_bootstrap_cleanup_failure_reports_published_database(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    data_root.mkdir(parents=True)
+    system_root = workspace / "modules" / "bach" / "system"
+    system_root.mkdir(parents=True)
+
+    def create_valid_staged_db(*args, **kwargs):
+        staged = Path(kwargs["env"]["BACH_DB"])
+        with sqlite3.connect(staged) as conn:
+            conn.execute("CREATE TABLE fixture (id INTEGER PRIMARY KEY)")
+            conn.execute("CREATE TABLE _migrations (filename TEXT PRIMARY KEY)")
+        return subprocess.CompletedProcess(args[0], 0, "", "")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", create_valid_staged_db)
+    real_rmtree = lifecycle.shutil.rmtree
+
+    def cleanup_then_report_error(path):
+        real_rmtree(path)
+        raise OSError("synthetic cleanup warning after publication")
+
+    monkeypatch.setattr(lifecycle.shutil, "rmtree", cleanup_then_report_error)
+    final_path = data_root / "bach.db"
+    with pytest.raises(LifecycleError, match="vollständig veröffentlicht"):
+        lifecycle._bootstrap_bach_database(
+            python_executable=Path(sys.executable),
+            workspace_root=workspace,
+            system_root=system_root,
+            data_root=data_root,
+            runtime_env={"BACH_DB": str(final_path)},
+        )
+    assert final_path.is_file()
+    with sqlite3.connect(final_path) as conn:
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+
+
+def test_bach_database_bootstrap_no_replace_preserves_concurrent_creator(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    data_root.mkdir(parents=True)
+    system_root = workspace / "modules" / "bach" / "system"
+    system_root.mkdir(parents=True)
+    final_path = data_root / "bach.db"
+    sentinel = b"concurrent-creator-db"
+
+    def create_final_during_bootstrap(*args, **kwargs):
+        env = kwargs["env"]
+        staged = Path(env["BACH_DB"])
+        staged.write_bytes(b"staged-bootstrap-db")
+        final_path.write_bytes(sentinel)
+        return subprocess.CompletedProcess(args[0], 0, "", "")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", create_final_during_bootstrap)
+    with pytest.raises(LifecycleError, match="anderweitig angelegt"):
+        lifecycle._bootstrap_bach_database(
+            python_executable=Path(sys.executable),
+            workspace_root=workspace,
+            system_root=system_root,
+            data_root=data_root,
+            runtime_env={"BACH_DB": str(final_path)},
+        )
+    assert final_path.read_bytes() == sentinel
+    assert not list(data_root.glob(".bach-db-bootstrap-*"))
 
 
 def test_cold_plan_reports_bound_bach_as_planned_without_readiness(tmp_path):
@@ -350,6 +506,7 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
     monkeypatch.setattr(lifecycle, "verify_installed_gui", lambda *_: SimpleNamespace(installed_verified=True))
     monkeypatch.setattr(lifecycle, "verify_bound_provider", lambda path, binding: binding["verification"])
     monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
+    monkeypatch.setattr(lifecycle, "_bootstrap_bach_database", lambda **_: False)
     port_sock = socket.socket()
     port_sock.bind(("127.0.0.1", 0))
     port = port_sock.getsockname()[1]

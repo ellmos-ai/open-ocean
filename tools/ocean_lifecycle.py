@@ -13,13 +13,17 @@ import math
 import os
 import secrets
 import signal
+import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+import warnings
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -804,6 +808,13 @@ def _bach_runtime_spec(
         _workspace_owned_path(workspace_root, path, "BACH runtime directory")
         path.mkdir(parents=True, exist_ok=True)
         _workspace_owned_path(workspace_root, path, "BACH runtime directory")
+    _bootstrap_bach_database(
+        python_executable=python_executable,
+        workspace_root=workspace_root,
+        system_root=system_root,
+        data_root=data_root,
+        runtime_env=runtime_env,
+    )
     base_url = f"http://127.0.0.1:{port}"
     return {
         "runtime_id": provider.id,
@@ -815,6 +826,126 @@ def _bach_runtime_spec(
         "runtime_url": base_url,
         "health_url": f"{base_url}/api/health",
     }
+
+
+def _bootstrap_bach_database(
+    *,
+    python_executable: Path,
+    workspace_root: Path,
+    system_root: Path,
+    data_root: Path,
+    runtime_env: dict[str, str],
+) -> bool:
+    """Atomically create only a missing, workspace-owned BACH database.
+
+    App.db owns BACH's schema and migration initialization. Run it in the
+    provider's isolated interpreter against a same-volume staging path, then
+    publish with a no-replace hard link. Existing databases are never opened.
+    """
+    final_path = _workspace_owned_path(workspace_root, data_root / "bach.db", "BACH database")
+    try:
+        existing_mode = final_path.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(existing_mode):
+            raise LifecycleError("Der vorhandene BACH-Datenbankpfad ist keine reguläre Datei.")
+        return False
+
+    staging_dir: Path | None = None
+    published = False
+    try:
+        staging_dir = Path(tempfile.mkdtemp(prefix=".bach-db-bootstrap-", dir=data_root))
+        _workspace_owned_path(workspace_root, staging_dir, "BACH-Datenbank-Staging")
+        staged_path = staging_dir / "bach.db"
+        _workspace_owned_path(workspace_root, staged_path, "BACH-Datenbank-Staging")
+        bootstrap_env = dict(runtime_env)
+        bootstrap_env["PYTHONPATH"] = str(system_root.resolve(strict=True))
+        bootstrap_env["BACH_DB"] = str(staged_path)
+        bootstrap_code = r"""
+import socket
+def _deny_network(*args, **kwargs):
+    raise RuntimeError("network_disabled_during_bach_db_bootstrap")
+socket.socket.connect = _deny_network
+socket.socket.connect_ex = _deny_network
+socket.create_connection = _deny_network
+from pathlib import Path
+import sqlite3
+from core.app import App
+system = Path(__import__("os").environ["PYTHONPATH"])
+app = App(base_path=system)
+db = app.db
+with db.connect() as conn:
+    result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if result and result[0]:
+        raise RuntimeError("database_checkpoint_busy")
+    mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+    if not mode or mode[0].lower() != "delete":
+        raise RuntimeError("database_journal_not_quiescent")
+uri = Path(db.db_path).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True) as conn:
+    check = conn.execute("PRAGMA quick_check").fetchone()
+    if not check or check[0] != "ok":
+        raise RuntimeError("database_quick_check_failed")
+    table_count = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+    if table_count < 1:
+        raise RuntimeError("database_schema_missing")
+    migration_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_migrations'").fetchone()
+    if not migration_table or conn.execute("SELECT COUNT(*) FROM _migrations").fetchone()[0] < 1:
+        raise RuntimeError("database_migration_baseline_missing")
+"""
+        try:
+            proc = subprocess.run(
+                [str(python_executable), "-c", bootstrap_code],
+                cwd=workspace_root,
+                env=_child_environment({"inherit_env": False, "env": bootstrap_env}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise LifecycleError("Die isolierte BACH-Erstinitialisierung ist fehlgeschlagen.") from exc
+        if proc.returncode != 0:
+            diagnostic = (proc.stderr.strip() or proc.stdout.strip() or "Initialisierung fehlgeschlagen")[:1000]
+            raise LifecycleError(f"Die isolierte BACH-Erstinitialisierung ist fehlgeschlagen ({diagnostic}).")
+        if not staged_path.is_file() or staged_path.stat().st_size == 0:
+            raise LifecycleError("Die isolierte BACH-Erstinitialisierung hat keine vollständige Datenbank erzeugt.")
+        _workspace_owned_path(workspace_root, staging_dir, "BACH-Datenbank-Staging")
+        _workspace_owned_path(workspace_root, staged_path, "BACH-Datenbank-Staging")
+        for sidecar in (Path(f"{staged_path}-wal"), Path(f"{staged_path}-shm"), Path(f"{staged_path}-journal")):
+            if sidecar.exists():
+                raise LifecycleError("Die isolierte BACH-Datenbank besitzt noch offene SQLite-Seitendateien.")
+        _workspace_owned_path(workspace_root, final_path, "BACH database")
+        try:
+            os.link(staged_path, final_path)
+        except FileExistsError:
+            raise LifecycleError("Die BACH-Datenbank wurde während der Erstinitialisierung anderweitig angelegt.")
+        except OSError as exc:
+            raise LifecycleError("Die neue BACH-Datenbank konnte nicht atomar ohne Überschreiben veröffentlicht werden.") from exc
+        published = True
+    except BaseException:
+        if staging_dir is not None:
+            try:
+                shutil.rmtree(staging_dir)
+            except OSError:
+                warnings.warn(
+                    "Der fehlgeschlagene BACH-Erststart konnte sein temporäres Staging-Verzeichnis nicht vollständig bereinigen; der ursprüngliche Fehler bleibt maßgeblich.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        raise
+    if staging_dir is not None:
+        try:
+            shutil.rmtree(staging_dir)
+        except OSError as exc:
+            if published:
+                raise LifecycleError(
+                    "Die BACH-Datenbank wurde vollständig veröffentlicht, aber ihr temporäres Staging-Verzeichnis konnte nicht bereinigt werden."
+                ) from exc
+            raise LifecycleError("Das temporäre BACH-Datenbank-Staging konnte nicht bereinigt werden.") from exc
+    return published
 
 
 def _workspace_owned_path(workspace_root: Path, path: Path, label: str) -> Path:

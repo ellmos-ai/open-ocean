@@ -274,6 +274,9 @@ def _serve(workspace: Path, resources: Path, parent_closed: threading.Event) -> 
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Startet die lokale Laufzeit der Ocean-Desktop-App.")
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--resources", type=Path, required=True)

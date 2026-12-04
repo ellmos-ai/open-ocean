@@ -11,6 +11,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import secrets
 import signal
 import shutil
@@ -1549,6 +1550,7 @@ def up_from_paths(
     gui_archive_sha256: str | None = None,
     policy_registry: Path | None = None,
     lock_cache: Path | None = None,
+    desktop_package_identity: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     lock_cache = _validated_host_lock_cache(lock_cache)
     if lock_cache is not None and gui_archive is None:
@@ -1581,6 +1583,13 @@ def up_from_paths(
         "plan": plan,
         "projection": {"manifest": str(manifest_path), "lock": str(lock_path)},
     }
+    if desktop_package_identity is not None:
+        if (
+            desktop_package_identity.get("schema") != "ellmos.ocean-desktop-package.v1"
+            or not re.fullmatch(r"[0-9a-f]{64}", desktop_package_identity.get("fingerprint", ""))
+        ):
+            raise LifecycleError("Die Ocean-Desktop-Paketidentität ist ungültig.", exit_code=3)
+        install["desktop_package"] = dict(desktop_package_identity)
     _write_json_atomic(workspace / INSTALL_STATE, install)
     install_bytes = (workspace / INSTALL_STATE).read_bytes()
     runtime_binding = binding_for_runtime(install, install_bytes, workspace)
@@ -1635,6 +1644,31 @@ def start_installed_runtime(
     health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
 ) -> dict[str, Any]:
     """Start a verified installed snapshot without consulting live recipe authority."""
+    return _start_installed_runtime_impl(workspace, host=host, port=port, health_timeout=health_timeout)
+
+
+def _start_installed_runtime_locked(
+    workspace: Path,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+) -> dict[str, Any]:
+    """Start an installed snapshot while the caller owns ``_start_lock``."""
+    return _start_installed_runtime_impl(
+        workspace, host=host, port=port, health_timeout=health_timeout, _lock_owned=True,
+    )
+
+
+def _start_installed_runtime_impl(
+    workspace: Path,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+    _lock_owned: bool = False,
+) -> dict[str, Any]:
+    """Shared start logic; update transactions may already hold the workspace lock."""
     install_path = workspace / INSTALL_STATE
     install, install_bytes = _read_json_snapshot(install_path)
     if install.get("schema") != "ellmos.open-ocean-install-state.v1":
@@ -1694,7 +1728,8 @@ def start_installed_runtime(
     manifest_path = workspace / "sovereign.manifest.json"
     if not manifest_path.is_file():
         raise LifecycleError(f"Installierte Runtime-Projektion fehlt: {manifest_path}", exit_code=3)
-    runtime_state = start_runtime(
+    starter = _start_runtime_locked if _lock_owned else start_runtime
+    runtime_state = starter(
         provider,
         components,
         workspace,

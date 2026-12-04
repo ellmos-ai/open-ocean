@@ -12,10 +12,13 @@ import json
 import os
 import re
 import socket
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 SCHEMA = "ellmos.ocean-desktop-runtime.v1"
@@ -140,6 +143,12 @@ def _prepare_package(resources: Path, state: Path, git: Path) -> dict:
     bindings.pop("content_hash", None)
     canonical = json.dumps(bindings, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     bindings["content_hash"] = hashlib.sha256(canonical).hexdigest()
+    package_identity = {
+        "schema": "ellmos.ocean-desktop-package.v1",
+        "fingerprint": hashlib.sha256(
+            json.dumps(index, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
 
     local_gitconfig = state / "package.gitconfig"
     if local_gitconfig.resolve(strict=False) != local_gitconfig:
@@ -183,7 +192,63 @@ def _prepare_package(resources: Path, state: Path, git: Path) -> dict:
         "gui_archive": composition / "gui.zip",
         "gui_source_commit": index["gui_source_commit"],
         "gui_archive_sha256": input_hashes["gui.zip"],
+        "desktop_package_identity": package_identity,
     }
+
+
+def _compose_update_candidate(
+    *, resources: Path, candidate_workspace: Path, candidate_profile: Path,
+    options: dict[str, Any], package_identity: dict[str, str],
+) -> None:
+    """Apply and verify a package into a private workspace without starting BACH."""
+    from tools import ocean_lifecycle as lifecycle
+
+    candidate_workspace.mkdir(parents=True, exist_ok=False)
+    identity = options.get("desktop_package_identity")
+    if identity != package_identity:
+        raise DesktopRuntimeError("Ocean-Paketidentität änderte sich während der Kandidatenprüfung.")
+    transaction_options = {
+        "bundles_root": options["bundles_root"],
+        "system_manifest": options["system_manifest"],
+        "skills_registry": options["skills_registry"],
+        "workspace": candidate_workspace,
+        "component_bindings": options["component_bindings"],
+        "source_pins": options["source_pins"],
+        "apply": True,
+        "gui_archive": options["gui_archive"],
+        "gui_source_commit": options["gui_source_commit"],
+        "gui_archive_sha256": options["gui_archive_sha256"],
+    }
+    transaction, selected_catalog, catalog_hash = lifecycle._run_transaction_with_catalog_capture(
+        modules_catalog=options["modules_catalog"], transaction_options=transaction_options,
+    )
+    plan = lifecycle.lifecycle_plan(transaction)
+    lifecycle._assert_composition_complete(plan, candidate_workspace)
+    lifecycle.select_runtime_provider(transaction["components"])
+    manifest_path, lock_path = lifecycle.write_runtime_projection(candidate_workspace, transaction)
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    install = {
+        "schema": "ellmos.open-ocean-install-state.v1",
+        "recorded_at": lifecycle._now(),
+        "workspace": str(candidate_workspace.resolve(strict=True)),
+        "binding": lifecycle.new_install_binding(),
+        "runtime_launch": {"host": "127.0.0.1", "port": port},
+        "plan": plan,
+        "projection": {"manifest": str(manifest_path), "lock": str(lock_path)},
+        "desktop_package": package_identity,
+    }
+    plan_paths = {
+        key: str(options[key]) for key in
+        ("bundles_root", "system_manifest", "modules_catalog", "skills_registry", "source_pins")
+    }
+    plan_paths["component_bindings"] = str(options["component_bindings"])
+    bridge = lifecycle.build_bridge_config(plan_paths, transaction["components"], candidate_workspace, None)
+    lifecycle._write_json_private(candidate_workspace / "ocean.gui-bridge.json", bridge)
+    catalog = lifecycle.public_catalog_snapshot(selected_catalog, catalog_hash)
+    lifecycle._publish_bach_module_catalog(candidate_workspace, catalog)
+    lifecycle._write_json_atomic(candidate_workspace / "ocean.install.json", install)
 
 
 def _stop_owned_runtime(workspace: Path, instance_id: str) -> None:
@@ -241,19 +306,92 @@ def _serve(workspace: Path, resources: Path, parent_closed: Callable[[], bool]) 
     # Ocean computes legacy home-based defaults during import. Give it the
     # package profile before any of those defaults are evaluated.
     git = _configure_environment(resources, state)
-    from tools.ocean_lifecycle import INSTALL_STATE, _start_lock, start_installed_runtime, up_from_paths
+    from tools import desktop_update, ocean_lifecycle as lifecycle
+    INSTALL_STATE = lifecycle.INSTALL_STATE
+    start_installed_runtime = lifecycle.start_installed_runtime
+    up_from_paths = lifecycle.up_from_paths
 
     reply_stream = sys.stdout
     instance_id = None
-    with _start_lock(state):
+    with lifecycle._start_lock(state):
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 if parent_closed():
                     return
+                if (state / desktop_update.JOURNAL_NAME).is_file():
+                    desktop_update.recover_interrupted_update(workspace)
                 if (workspace / INSTALL_STATE).is_file():
-                    result = start_installed_runtime(workspace, host="127.0.0.1", health_timeout=HEALTH_TIMEOUT)
-                    if result.get("reused") is not False:
-                        raise DesktopRuntimeError("Dieser Ocean-Workspace läuft bereits außerhalb der Desktop-App.")
+                    old_install, old_receipt = lifecycle._read_json_snapshot(workspace / INSTALL_STATE)
+                    old_receipt_sha = hashlib.sha256(old_receipt).hexdigest()
+                    desktop_update.validate_existing_owner(workspace, old_receipt_sha)
+                    update_root = Path(tempfile.mkdtemp(prefix=".ocean-update-", dir=workspace.parent))
+                    candidate_workspace = update_root / "workspace"
+                    candidate_profile = update_root / "profile"
+                    try:
+                        candidate_git = _configure_environment(resources, candidate_profile)
+                        options = _prepare_package(resources, candidate_profile, candidate_git)
+                        package_identity = options.pop("desktop_package_identity")
+                        installed_identity = old_install.get("desktop_package")
+                        if installed_identity == package_identity:
+                            _configure_environment(resources, state)
+                            result = start_installed_runtime(
+                                workspace, host="127.0.0.1", health_timeout=HEALTH_TIMEOUT,
+                            )
+                        else:
+                            _compose_update_candidate(
+                                resources=resources, candidate_workspace=candidate_workspace,
+                                candidate_profile=candidate_profile, options=options,
+                                package_identity=package_identity,
+                            )
+                            if parent_closed():
+                                raise DesktopRuntimeError(
+                                    "Die Desktop-App wurde während der Paketprüfung geschlossen."
+                                )
+                            _configure_environment(resources, state)
+
+                            def start_old_after_rollback() -> dict[str, Any]:
+                                return lifecycle._start_installed_runtime_locked(
+                                    workspace, host="127.0.0.1", health_timeout=HEALTH_TIMEOUT,
+                                )
+
+                            result = desktop_update.promote_staged_generation(
+                                workspace=workspace,
+                                candidate_workspace=candidate_workspace,
+                                profile=state,
+                                candidate_profile=candidate_profile,
+                                expected_previous_receipt_sha256=old_receipt_sha,
+                                start_previous_after_rollback=start_old_after_rollback,
+                                parent_closed=parent_closed,
+                                health_timeout=HEALTH_TIMEOUT,
+                            )
+                            if result.get("closed"):
+                                return
+                            if result.get("update_rolled_back"):
+                                print("Ocean-Desktop: Paketupdate wurde zurückgerollt; alter Stand läuft.",
+                                      file=sys.stderr, flush=True)
+                        if result.get("reused") is not False:
+                            raise DesktopRuntimeError("Dieser Ocean-Workspace läuft bereits außerhalb der Desktop-App.")
+                    except (DesktopRuntimeError, desktop_update.DesktopUpdateError, RuntimeError, OSError, ValueError,
+                            KeyError, TypeError, subprocess.SubprocessError) as update_error:
+                        if parent_closed():
+                            return
+                        _configure_environment(resources, state)
+                        # A package-preflight error has not modified the active generation.
+                        # Promotion errors fail closed because their journal may require recovery.
+                        if (state / desktop_update.JOURNAL_NAME).exists():
+                            raise DesktopRuntimeError(f"Ocean-Update benötigt Recovery: {update_error}") from update_error
+                        desktop_update.validate_existing_owner(workspace, old_receipt_sha)
+                        print(f"Ocean-Desktop: Paketupdate nicht möglich; nutze den vorhandenen Stand: {update_error}",
+                              file=sys.stderr, flush=True)
+                        result = start_installed_runtime(
+                            workspace, host="127.0.0.1", health_timeout=HEALTH_TIMEOUT,
+                        )
+                    finally:
+                        _configure_environment(resources, state)
+                        if update_root.exists() and not (state / desktop_update.JOURNAL_NAME).exists():
+                            if update_root.is_symlink() or update_root.parent.resolve(strict=True) != workspace.parent:
+                                raise DesktopRuntimeError("Ocean-Update-Stagingpfad ist umgeleitet.")
+                            shutil.rmtree(update_root)
                 else:
                     options = _prepare_package(resources, state, git)
                     if parent_closed():

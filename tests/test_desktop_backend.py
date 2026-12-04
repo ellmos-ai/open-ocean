@@ -1,13 +1,16 @@
 """Ownership checks for the packaged desktop backend bridge."""
 import json
+import hashlib
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
 
-from tools import desktop_backend, ocean_lifecycle
+from tools import desktop_backend, desktop_update, ocean_lifecycle
 from tools.package_desktop_runtime import _keep_git_repository_after_packaging
+from tools.install_binding import RUNTIME_SCHEMA, new_install_binding
 
 
 @pytest.mark.parametrize("recorded_instance,stops", [("owned-instance", True), ("foreign-instance", False)])
@@ -66,3 +69,232 @@ def test_packaged_detached_git_sources_survive_file_only_copy(tmp_path):
     alternates.write_text((source / ".git" / "objects").as_posix() + "\n", encoding="utf-8")
     with pytest.raises(desktop_backend.DesktopRuntimeError, match="unabhängigen Git-Objektspeicher"):
         _keep_git_repository_after_packaging(git, installed, commit)
+
+
+def _write_update_fixture(workspace: Path, candidate_workspace: Path, profile: Path,
+                          candidate_profile: Path) -> tuple[bytes, str]:
+    workspace.mkdir(parents=True)
+    candidate_workspace.mkdir(parents=True)
+    profile.mkdir(parents=True)
+    candidate_profile.mkdir(parents=True)
+    for root, name, content in (
+        (workspace, "modules/wiki/module.txt", "old module"),
+        (candidate_workspace, "modules/wiki/module.txt", "new module"),
+        (workspace, "skills/local-extra/SKILL.md", "user-edited existing skill"),
+        (candidate_workspace, "skills/packaged-new/SKILL.md", "new packaged skill"),
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    db = workspace / "state/data/bach.db"
+    db.parent.mkdir(parents=True)
+    db.write_bytes(b"synthetic user tasks: task-1\x00v1")
+    old_module_catalog = workspace / "state/data/catalog/.MODULES/modules.catalog.json"
+    old_module_catalog.parent.mkdir(parents=True)
+    old_module_catalog.write_text('{"generation":"v1"}\n', encoding="utf-8")
+    candidate_catalog = candidate_workspace / "state/data/catalog/.MODULES/modules.catalog.json"
+    candidate_catalog.parent.mkdir(parents=True)
+    candidate_catalog.write_text('{"generation":"v2"}\n', encoding="utf-8")
+
+    old_install = {
+        "schema": "ellmos.open-ocean-install-state.v1",
+        "workspace": str(workspace.resolve()),
+        "binding": new_install_binding(),
+        "runtime_launch": {"host": "127.0.0.1", "port": 0},
+        "plan": {"readiness": {"full_composition": True, "required_components_missing": []},
+                 "transaction": {"components": []}},
+        "projection": {"manifest": str(workspace / "sovereign.manifest.json"),
+                       "lock": str(workspace / "sovereign.lock.json")},
+        "desktop_package": {"schema": "ellmos.ocean-desktop-package.v1", "fingerprint": "1" * 64},
+    }
+    old_bytes = (json.dumps(old_install) + "\n").encode("utf-8")
+    (workspace / "ocean.install.json").write_bytes(old_bytes)
+    (workspace / "sovereign.manifest.json").write_text(json.dumps({"path": str(workspace)}), encoding="utf-8")
+    (workspace / "sovereign.lock.json").write_text('{"generation":"v1"}\n', encoding="utf-8")
+    (workspace / "ocean.gui-bridge.json").write_text(json.dumps({"plan_paths": {"root": str(profile)}}), encoding="utf-8")
+    (workspace / ocean_lifecycle.RUNTIME_STATE).write_text(json.dumps({
+        "schema": RUNTIME_SCHEMA, "instance_id": str(uuid.uuid4()), "status": "stopped",
+        "runtime_url": "http://127.0.0.1:0",
+    }), encoding="utf-8")
+    (workspace / ocean_lifecycle.RUNTIME_SPEC).write_text('{"bind":{"host":"127.0.0.1","port":0}}\n',
+                                                         encoding="utf-8")
+    (profile / "package.gitconfig").write_text("old profile\n", encoding="utf-8")
+    (profile / "modules.catalog.json").write_text('{"generation":"v1"}\n', encoding="utf-8")
+    (profile / "component-bindings.json").write_text('{"generation":"v1"}\n', encoding="utf-8")
+
+    candidate_install = {
+        "schema": "ellmos.open-ocean-install-state.v1",
+        "workspace": str(candidate_workspace.resolve()),
+        "binding": new_install_binding(),
+        "runtime_launch": {"host": "127.0.0.1", "port": 0},
+        "plan": {"readiness": {"full_composition": True, "required_components_missing": []},
+                 "transaction": {"components": []}},
+        "projection": {"manifest": str(candidate_workspace / "sovereign.manifest.json"),
+                       "lock": str(candidate_workspace / "sovereign.lock.json")},
+        "desktop_package": {"schema": "ellmos.ocean-desktop-package.v1", "fingerprint": "2" * 64},
+    }
+    (candidate_workspace / "ocean.install.json").write_text(json.dumps(candidate_install), encoding="utf-8")
+    (candidate_workspace / "sovereign.manifest.json").write_text(
+        json.dumps({"path": str(candidate_workspace)}), encoding="utf-8",
+    )
+    (candidate_workspace / "sovereign.lock.json").write_text('{"generation":"v2"}\n', encoding="utf-8")
+    (candidate_workspace / "ocean.gui-bridge.json").write_text(
+        json.dumps({"plan_paths": {"root": str(candidate_profile)}}), encoding="utf-8",
+    )
+    for filename in ("package.gitconfig", "modules.catalog.json", "component-bindings.json"):
+        content = "new package profile\n" if filename == "package.gitconfig" else '{"generation":"v2"}\n'
+        (candidate_profile / filename).write_text(content, encoding="utf-8")
+    (workspace / "ocean-dev.activation-log.json").write_text(json.dumps({
+        "schema": "ellmos.open-ocean-activation-log.v1",
+        "entries": [{"type": "skill", "ref": "skill:local-extra", "id": "local-extra",
+                     "dest": str(workspace / "skills/local-extra")}],
+    }), encoding="utf-8")
+    (candidate_workspace / "ocean-dev.activation-log.json").write_text(json.dumps({
+        "schema": "ellmos.open-ocean-activation-log.v1",
+        "entries": [{"type": "skill", "ref": "skill:packaged-new", "id": "packaged-new",
+                     "dest": str(candidate_workspace / "skills/packaged-new")}],
+    }), encoding="utf-8")
+    return old_bytes, hashlib.sha256(old_bytes).hexdigest()
+
+
+def test_staged_desktop_update_promotes_pins_and_preserves_user_database(tmp_path, monkeypatch):
+    workspace = tmp_path / "app" / "ocean"
+    stage_root = workspace.parent / ".ocean-update-success"
+    candidate_workspace = stage_root / "workspace"
+    profile = workspace.with_name(workspace.name + "-desktop")
+    candidate_profile = stage_root / "profile"
+    old_bytes, old_sha = _write_update_fixture(workspace, candidate_workspace, profile, candidate_profile)
+    db = workspace / "state/data/bach.db"
+    db_before = db.read_bytes()
+    db_identity = db.stat().st_ino
+
+    def fake_start(active_workspace, *, health_timeout):
+        install, raw = ocean_lifecycle._read_json_snapshot(active_workspace / ocean_lifecycle.INSTALL_STATE)
+        binding = ocean_lifecycle.binding_for_runtime(install, raw, active_workspace)
+        runtime = {
+            "schema": RUNTIME_SCHEMA, "instance_id": str(uuid.uuid4()),
+            "status": "running", "runtime_url": "http://127.0.0.1:0", "install_binding": binding,
+        }
+        (active_workspace / ocean_lifecycle.RUNTIME_STATE).write_text(json.dumps(runtime), encoding="utf-8")
+        return {"runtime": {"instance_id": runtime["instance_id"], "url": runtime["runtime_url"]},
+                "reused": False}
+
+    monkeypatch.setattr(ocean_lifecycle, "_start_installed_runtime_locked", fake_start)
+    result = desktop_update.promote_staged_generation(
+        workspace=workspace, candidate_workspace=candidate_workspace, profile=profile,
+        candidate_profile=candidate_profile, expected_previous_receipt_sha256=old_sha,
+        start_previous_after_rollback=lambda: pytest.fail("rollback callback should not run"),
+        health_timeout=1,
+    )
+    assert result["reused"] is False
+    assert (workspace / "modules/wiki/module.txt").read_text(encoding="utf-8") == "new module"
+    assert json.loads((workspace / "ocean.install.json").read_text(encoding="utf-8"))["desktop_package"]["fingerprint"] == "2" * 64
+    assert db.read_bytes() == db_before
+    assert db.stat().st_ino == db_identity
+    assert (workspace / "skills/packaged-new/SKILL.md").read_text(encoding="utf-8") == "new packaged skill"
+    activation = json.loads((workspace / "ocean-dev.activation-log.json").read_text(encoding="utf-8"))
+    assert activation["entries"][0]["dest"] == str(workspace / "skills/packaged-new")
+    assert not (profile / desktop_update.JOURNAL_NAME).exists()
+    assert not stage_root.exists()
+    history = profile / desktop_update._GENERATION_HISTORY
+    previous = list(history.glob("generation-*"))
+    assert len(previous) == 1
+    descriptor = json.loads((previous[0] / "previous-generation.json").read_text(encoding="utf-8"))
+    assert descriptor["previous_receipt_sha256"] == old_sha
+    assert (previous[0] / "item-0/wiki/module.txt").read_text(encoding="utf-8") == "old module"
+    assert (previous[0] / "item-1/local-extra/SKILL.md").read_text(encoding="utf-8") == "user-edited existing skill"
+    assert hashlib.sha256(old_bytes).hexdigest() == old_sha
+
+
+def test_failed_desktop_update_restores_exact_generation_and_database(tmp_path, monkeypatch):
+    workspace = tmp_path / "app" / "ocean"
+    stage_root = workspace.parent / ".ocean-update-failure"
+    candidate_workspace = stage_root / "workspace"
+    profile = workspace.with_name(workspace.name + "-desktop")
+    candidate_profile = stage_root / "profile"
+    old_bytes, old_sha = _write_update_fixture(workspace, candidate_workspace, profile, candidate_profile)
+    db = workspace / "state/data/bach.db"
+    db_before = db.read_bytes()
+    db_identity = db.stat().st_ino
+    old_module = (workspace / "modules/wiki/module.txt").read_bytes()
+
+    def fake_start(active_workspace, *, health_timeout):
+        install, raw = ocean_lifecycle._read_json_snapshot(active_workspace / ocean_lifecycle.INSTALL_STATE)
+        if install.get("desktop_package", {}).get("fingerprint") == "2" * 64:
+            db.write_bytes(b"candidate startup migration then failure")
+            binding = ocean_lifecycle.binding_for_runtime(install, raw, active_workspace)
+            (active_workspace / ocean_lifecycle.RUNTIME_STATE).write_text(json.dumps({
+                "schema": RUNTIME_SCHEMA, "instance_id": str(uuid.uuid4()),
+                "status": "running", "runtime_url": "http://127.0.0.1:0", "install_binding": binding,
+            }), encoding="utf-8")
+            raise RuntimeError("synthetic candidate health failure")
+        return {"runtime": {"instance_id": "old-instance", "url": "http://127.0.0.1:0"},
+                "reused": False}
+
+    monkeypatch.setattr(ocean_lifecycle, "_start_installed_runtime_locked", fake_start)
+    def stop(workspace):
+        state = json.loads((workspace / ocean_lifecycle.RUNTIME_STATE).read_text(encoding="utf-8"))
+        state["status"] = "stopped"
+        (workspace / ocean_lifecycle.RUNTIME_STATE).write_text(json.dumps(state), encoding="utf-8")
+        return {"stopped": True}
+
+    monkeypatch.setattr(ocean_lifecycle, "down_for_workspace", stop)
+    result = desktop_update.promote_staged_generation(
+        workspace=workspace, candidate_workspace=candidate_workspace, profile=profile,
+        candidate_profile=candidate_profile, expected_previous_receipt_sha256=old_sha,
+        start_previous_after_rollback=lambda: fake_start(workspace, health_timeout=1), health_timeout=1,
+    )
+    assert result["update_rolled_back"] is True
+    assert (workspace / "modules/wiki/module.txt").read_bytes() == old_module
+    assert (workspace / "skills/local-extra/SKILL.md").read_text(encoding="utf-8") == "user-edited existing skill"
+    assert (workspace / "ocean.install.json").read_bytes() == old_bytes
+    assert db.read_bytes() == db_before
+    assert db.stat().st_ino == db_identity
+    assert not (profile / desktop_update.JOURNAL_NAME).exists()
+    assert not stage_root.exists()
+
+
+def test_desktop_update_retains_candidate_when_stop_is_unconfirmed(tmp_path, monkeypatch):
+    workspace = tmp_path / "app" / "ocean"
+    stage_root = workspace.parent / ".ocean-update-stop-unconfirmed"
+    candidate_workspace = stage_root / "workspace"
+    profile = workspace.with_name(workspace.name + "-desktop")
+    candidate_profile = stage_root / "profile"
+    _old_bytes, old_sha = _write_update_fixture(workspace, candidate_workspace, profile, candidate_profile)
+
+    def fake_start(active_workspace, *, health_timeout):
+        install, raw = ocean_lifecycle._read_json_snapshot(active_workspace / ocean_lifecycle.INSTALL_STATE)
+        binding = ocean_lifecycle.binding_for_runtime(install, raw, active_workspace)
+        (active_workspace / ocean_lifecycle.RUNTIME_STATE).write_text(json.dumps({
+            "schema": RUNTIME_SCHEMA, "instance_id": str(uuid.uuid4()),
+            "status": "running", "runtime_url": "http://127.0.0.1:0", "install_binding": binding,
+        }), encoding="utf-8")
+        raise RuntimeError("synthetic start failure")
+
+    monkeypatch.setattr(ocean_lifecycle, "_start_installed_runtime_locked", fake_start)
+    monkeypatch.setattr(ocean_lifecycle, "down_for_workspace", lambda _workspace: {"stopped": False})
+    with pytest.raises(desktop_update.DesktopUpdateError, match="Stop nicht"):
+        desktop_update.promote_staged_generation(
+            workspace=workspace, candidate_workspace=candidate_workspace, profile=profile,
+            candidate_profile=candidate_profile, expected_previous_receipt_sha256=old_sha,
+            start_previous_after_rollback=lambda: pytest.fail("must retain the candidate before old start"),
+            health_timeout=1,
+        )
+    assert (workspace / "modules/wiki/module.txt").read_text(encoding="utf-8") == "new module"
+    assert (profile / desktop_update.JOURNAL_NAME).is_file()
+    assert list(profile.glob(".update-backup-*"))
+    with pytest.raises(desktop_update.DesktopUpdateError, match="Stop-Bestätigung"):
+        desktop_update.recover_interrupted_update(workspace)
+    assert (workspace / "modules/wiki/module.txt").read_text(encoding="utf-8") == "new module"
+
+    def confirmed_stop(active_workspace):
+        state = json.loads((active_workspace / ocean_lifecycle.RUNTIME_STATE).read_text(encoding="utf-8"))
+        state["status"] = "stopped"
+        (active_workspace / ocean_lifecycle.RUNTIME_STATE).write_text(json.dumps(state), encoding="utf-8")
+        return {"stopped": True}
+
+    monkeypatch.setattr(ocean_lifecycle, "down_for_workspace", confirmed_stop)
+    assert desktop_update.recover_interrupted_update(workspace) is True
+    assert (workspace / "modules/wiki/module.txt").read_text(encoding="utf-8") == "old module"
+    assert (workspace / "ocean.install.json").read_bytes() == _old_bytes
+    assert not (profile / desktop_update.JOURNAL_NAME).exists()

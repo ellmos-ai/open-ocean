@@ -197,16 +197,12 @@ def _prepare_package(resources: Path, state: Path, git: Path) -> dict:
 
 
 def _compose_update_candidate(
-    *, resources: Path, candidate_workspace: Path, candidate_profile: Path,
-    options: dict[str, Any], package_identity: dict[str, str],
+    *, candidate_workspace: Path, options: dict[str, Any],
 ) -> None:
     """Apply and verify a package into a private workspace without starting BACH."""
     from tools import ocean_lifecycle as lifecycle
 
     candidate_workspace.mkdir(parents=True, exist_ok=False)
-    identity = options.get("desktop_package_identity")
-    if identity != package_identity:
-        raise DesktopRuntimeError("Ocean-Paketidentität änderte sich während der Kandidatenprüfung.")
     transaction_options = {
         "bundles_root": options["bundles_root"],
         "system_manifest": options["system_manifest"],
@@ -237,7 +233,7 @@ def _compose_update_candidate(
         "runtime_launch": {"host": "127.0.0.1", "port": port},
         "plan": plan,
         "projection": {"manifest": str(manifest_path), "lock": str(lock_path)},
-        "desktop_package": package_identity,
+        "desktop_package": options["desktop_package_identity"],
     }
     plan_paths = {
         key: str(options[key]) for key in
@@ -330,7 +326,7 @@ def _serve(workspace: Path, resources: Path, parent_closed: Callable[[], bool]) 
                     try:
                         candidate_git = _configure_environment(resources, candidate_profile)
                         options = _prepare_package(resources, candidate_profile, candidate_git)
-                        package_identity = options.pop("desktop_package_identity")
+                        package_identity = options["desktop_package_identity"]
                         installed_identity = old_install.get("desktop_package")
                         if installed_identity == package_identity:
                             _configure_environment(resources, state)
@@ -339,9 +335,7 @@ def _serve(workspace: Path, resources: Path, parent_closed: Callable[[], bool]) 
                             )
                         else:
                             _compose_update_candidate(
-                                resources=resources, candidate_workspace=candidate_workspace,
-                                candidate_profile=candidate_profile, options=options,
-                                package_identity=package_identity,
+                                candidate_workspace=candidate_workspace, options=options,
                             )
                             if parent_closed():
                                 raise DesktopRuntimeError(

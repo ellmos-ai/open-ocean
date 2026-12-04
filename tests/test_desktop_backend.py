@@ -1,4 +1,5 @@
 """Ownership checks for the packaged desktop backend bridge."""
+import contextlib
 import json
 import hashlib
 import shutil
@@ -36,6 +37,43 @@ def test_closed_desktop_pipe_skips_workspace_creation(tmp_path):
     workspace = tmp_path / "workspace"
     desktop_backend._serve(workspace, tmp_path, lambda: True)
     assert not list(tmp_path.iterdir())
+
+
+def test_desktop_update_passes_package_identity_to_composition(tmp_path, monkeypatch):
+    resources = tmp_path / "resources"
+    executable = resources / "python" / "python.exe"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ocean_lifecycle.INSTALL_STATE).write_text("{}", encoding="utf-8")
+    identity = {"fingerprint": "a" * 64}
+    events = []
+
+    def compose(*, candidate_workspace, options, **_):
+        assert candidate_workspace != workspace
+        assert options["desktop_package_identity"] == identity
+        events.append("composed")
+
+    def promote(**_):
+        events.append("promoted")
+        return {"reused": False, "runtime": {
+            "instance_id": "updated", "url": "http://127.0.0.1:8123", "status": "running", "health": "ok",
+        }}
+
+    monkeypatch.setattr(desktop_backend, "__file__", str(resources / "desktop_backend.py"))
+    monkeypatch.setattr(desktop_backend.sys, "executable", str(executable))
+    monkeypatch.setattr(desktop_backend, "_configure_environment", lambda *_: None)
+    monkeypatch.setattr(desktop_backend, "_prepare_package", lambda *_: {"desktop_package_identity": identity})
+    monkeypatch.setattr(desktop_backend, "_compose_update_candidate", compose)
+    monkeypatch.setattr(desktop_backend, "_stop_owned_runtime", lambda *_: events.append("stopped"))
+    monkeypatch.setattr(ocean_lifecycle, "_start_lock", lambda *_: contextlib.nullcontext())
+    monkeypatch.setattr(desktop_update, "validate_existing_owner", lambda *_: None)
+    monkeypatch.setattr(desktop_update, "promote_staged_generation", promote)
+
+    desktop_backend._serve(workspace, resources, lambda: "promoted" in events)
+
+    assert events == ["composed", "promoted", "stopped"]
 
 
 def test_packaged_detached_git_sources_survive_file_only_copy(tmp_path):

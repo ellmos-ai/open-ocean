@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import socket
 import subprocess
@@ -121,10 +122,32 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider, components, gui_root = _components(workspace)
+    import_roots = [str((workspace / "modules" / "bach" / "system").resolve())]
+    fetch_receipts = []
     if with_control:
         binding = components[0]["detail"]["binding"]
         binding["required_provides"].append("bach.control.local")
         binding["verification"]["verified_provides"].append("bach.control.local")
+        task_master = (workspace / "modules" / "task-master").resolve()
+        package = task_master / "taskplan"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "worker_selection.py").touch()
+        repository = "https://example.invalid/task-master.git"
+        checkout_proof = {"head": "d" * 40, "repository": repository, "workspace_path": str(task_master),
+                          "git_root": str(task_master), "clean": "true"}
+        components.append({"ref": "module:task-master", "kind": "module", "status": "resolved",
+                           "detail": {"catalog_id": "task-master", "local_path": str(task_master),
+                                      "repository": repository}})
+        fetch_receipts.append({"ref": "module:task-master", "action": "fetched",
+                               "detail": {"sha": "d" * 40, "verification": checkout_proof}})
+
+        def verify_task_master(path, root, module, remote, sha):
+            assert (path, root, module, remote, sha) == (task_master, workspace, "task-master", repository, "d" * 40)
+            return checkout_proof
+
+        monkeypatch.setattr(lifecycle, "verify_fetched_workspace_module", verify_task_master)
+        import_roots.append(str(task_master))
     else:
         # A catalog claim alone cannot enable a runtime feature on an older pin.
         components[0]["detail"]["provides"].append("bach.control.local")
@@ -149,7 +172,10 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     monkeypatch.setattr(lifecycle, "verify_bound_provider", lambda path, binding: binding["verification"])
     monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
     monkeypatch.setattr(lifecycle, "_bootstrap_bach_database", lambda **_: False)
-    spec = _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123)
+    spec = _bach_runtime_spec(
+        provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123,
+        fetch_receipts=fetch_receipts,
+    )
 
     assert calls == [(gui_root, "a" * 40, "b" * 64)]
     assert spec["runtime_id"] == "bach"
@@ -161,7 +187,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     if isolated:
         assert spec["command"][1] == "-c"
         assert 'runpy.run_module("gui.server"' in spec["command"][2]
-        assert Path(spec["command"][3]) == (workspace / "modules" / "bach" / "system").resolve()
+        assert json.loads(spec["command"][3]) == import_roots
     else:
         assert spec["command"][1:3] == ["-m", "gui.server"]
     assert spec["cwd"] == str(workspace.resolve())
@@ -178,6 +204,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     assert Path(spec["env"]["ELLMOS_SYSTEM_GUI_DIST"]).resolve().is_relative_to(workspace.resolve())
     assert spec["env"]["BACH_IDLE_WORKER"] == "0"
     assert spec["env"]["BACH_MODE"] == "isolated"
+    assert spec["env"]["PYTHONPATH"] == os.pathsep.join(import_roots)
     assert spec["env"]["BACH_ALLOW_ONEDRIVE_DB_FALLBACK"] == "0"
     assert spec["env"]["BACH_CONTROL_HOST"] == "127.0.0.1"
     assert spec["env"]["BACH_CONTROL_PORT"] == "0"
@@ -188,6 +215,13 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     plan = lifecycle_plan({"components": components, "composition": {"id": "fixture-bach"}})
     assert plan["runtime"]["id"] == "bach"
     assert plan["readiness"]["runtime_host"] is True
+    if with_control:
+        fetch_receipts[0]["detail"]["verification"] = {**checkout_proof, "head": "e" * 40}
+        with pytest.raises(LifecycleError, match="Task-Master-Paket ist lokal nicht mehr verifizierbar"):
+            _bach_runtime_spec(
+                provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123,
+                fetch_receipts=fetch_receipts,
+            )
     mismatched = json.loads(json.dumps(components))
     mismatched[1]["detail"]["source_commit"] = "c" * 40
     with pytest.raises(LifecycleError, match="GUI-Kit-Pin und OCEAN-GUI-Archiv-Pin"):

@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 
 from tools.install_binding import binding_for_runtime, new_install_binding
 from tools.module_binding import bound_module_dir
-from tools.fetch_place import FetchError, verify_bound_provider
+from tools.fetch_place import FetchError, verify_bound_provider, verify_fetched_workspace_module
 from tools.runtime_supervisor import _child_environment
 from tools.source_pins import DEFAULT_SOURCE_PINS
 from tools.gui_release import GuiReleaseError, verify_installed_gui
@@ -629,6 +629,39 @@ def _ellmos_core_runtime_spec(
     }
 
 
+def _bach_import_roots(
+    system_root: Path,
+    workspace: Path,
+    components: list[dict[str, Any]],
+    fetch_receipts: list[dict[str, Any]] | None,
+) -> list[str]:
+    """Use Task-Master's selection package when composed and locally verified."""
+    roots = [str(system_root.resolve(strict=True))]
+    selected = [item for item in components if item.get("ref") == "module:task-master"
+                and item.get("status") == "resolved"]
+    fetched = [item for item in (fetch_receipts or []) if item.get("ref") == "module:task-master"
+               and item.get("action") == "fetched"]
+    if not selected or not fetched:
+        return roots
+    if len(selected) != 1 or len(fetched) != 1:
+        raise LifecycleError("Task-Master ist nicht eindeutig an diese BACH-Komposition gebunden.")
+    try:
+        source = bound_module_dir(selected[0], "task-master", workspace / "modules")
+        detail = fetched[0]["detail"]
+        repository = selected[0]["detail"]["repository"]
+        proof = verify_fetched_workspace_module(source, workspace, "task-master", repository, detail["sha"])
+        if proof != detail.get("verification"):
+            raise ValueError("task-master-source-proof-mismatch")
+        for name in ("__init__.py", "worker_selection.py"):
+            packaged_file = source / "taskplan" / name
+            if packaged_file.resolve(strict=True) != packaged_file or not packaged_file.is_file():
+                raise ValueError("invalid-taskplan-package-path")
+    except (OSError, ValueError, KeyError, TypeError, FetchError) as exc:
+        raise LifecycleError("Das komponierte Task-Master-Paket ist lokal nicht mehr verifizierbar.") from exc
+    roots.append(str(source))
+    return roots
+
+
 def _bach_runtime_spec(
     provider: RuntimeProvider,
     components: list[dict[str, Any]],
@@ -636,6 +669,8 @@ def _bach_runtime_spec(
     manifest_path: Path,
     host: str,
     port: int,
+    *,
+    fetch_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the explicit BACH GUI-server adapter for a workspace-local runtime."""
     if provider.id != "bach" or provider.entrypoints.get("service") not in {
@@ -730,6 +765,7 @@ def _bach_runtime_spec(
         raise LifecycleError("BACH benötigt einen vorhandenen Workspace.") from exc
     if not workspace_root.is_dir():
         raise LifecycleError("BACH benötigt einen vorhandenen Workspace-Ordner.")
+    import_roots = _bach_import_roots(system_root, workspace_root, components, fetch_receipts)
     state_root = workspace_root / "state"
     home_root = state_root / "home"
     local_root = state_root / "local"
@@ -785,7 +821,7 @@ def _bach_runtime_spec(
         "ELLMOS_MODULES_ROOT": str(modules_root),
         "ELLMOS_SKILLS_REPO": str(skills_repo_root),
         "REPOS_ROOT": str(repos_root),
-        "PYTHONPATH": str(system_root.resolve(strict=False)),
+        "PYTHONPATH": os.pathsep.join(import_roots),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUTF8": "1",
         # This provider is a workspace-owned standalone runtime. BACH's
@@ -834,13 +870,13 @@ def _bach_runtime_spec(
     )
     service = ["-m", "gui.server"]
     if sys.flags.isolated:
-        # Embedded CPython ignores PYTHONPATH. Pass the already verified BACH
-        # system directory explicitly while keeping the same module entry point.
+        # Embedded CPython ignores PYTHONPATH. Pass the verified import roots
+        # explicitly while keeping the same BACH module entry point.
         service = [
             "-c",
-            'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); '
+            'import json, runpy, sys; sys.path[:0] = json.loads(sys.argv.pop(1)); '
             'runpy.run_module("gui.server", run_name="__main__", alter_sys=True)',
-            str(system_root),
+            json.dumps(import_roots),
         ]
     command = [str(python_executable), *service, "--host", host, "--port", str(port)]
     if with_control:
@@ -1079,11 +1115,15 @@ def _runtime_spec_for_provider(
     manifest_path: Path,
     host: str,
     port: int,
+    *,
+    fetch_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if provider.id == "ellmos-core":
         return _ellmos_core_runtime_spec(provider, components, workspace, manifest_path, host, port)
     if provider.id == "bach":
-        return _bach_runtime_spec(provider, components, workspace, manifest_path, host, port)
+        return _bach_runtime_spec(
+            provider, components, workspace, manifest_path, host, port, fetch_receipts=fetch_receipts,
+        )
     raise LifecycleError(f"Für runtime.host {provider.id!r} ist noch kein OCEAN-Laufzeitadapter registriert.")
 
 
@@ -1298,6 +1338,7 @@ def start_runtime(
     port: int,
     startup_timeout: float = DEFAULT_HEALTH_TIMEOUT,
     install_binding: dict[str, Any] | None = None,
+    fetch_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Spawn the supervisor under the workspace start lock (see ``_start_lock``)."""
     # A non-positive or non-finite startup_timeout (0, negative, NaN, +-inf)
@@ -1324,6 +1365,7 @@ def start_runtime(
             port=port,
             startup_timeout=startup_timeout,
             install_binding=install_binding,
+            fetch_receipts=fetch_receipts,
         )
 
 
@@ -1366,11 +1408,14 @@ def _start_runtime_locked(
     port: int,
     startup_timeout: float = DEFAULT_HEALTH_TIMEOUT,
     install_binding: dict[str, Any] | None = None,
+    fetch_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     _assert_runtime_start_available(workspace, host=host, port=port)
     state_path = workspace / RUNTIME_STATE
 
-    launch = _runtime_spec_for_provider(provider, components, workspace, manifest_path, host, port)
+    launch = _runtime_spec_for_provider(
+        provider, components, workspace, manifest_path, host, port, fetch_receipts=fetch_receipts,
+    )
     token = secrets.token_urlsafe(32)
     spec = {
         "schema": "ellmos.open-ocean-runtime-spec.v1",
@@ -1616,6 +1661,7 @@ def up_from_paths(
         port=port,
         startup_timeout=health_timeout,
         install_binding=runtime_binding,
+        fetch_receipts=transaction.get("fetch"),
     )
     return {
         "schema": "ellmos.open-ocean-lifecycle-up.v1",
@@ -1707,6 +1753,7 @@ def start_installed_runtime(
         port=selected_port,
         startup_timeout=health_timeout,
         install_binding=install_binding,
+        fetch_receipts=transaction.get("fetch"),
     )
     return {
         "schema": "ellmos.open-ocean-lifecycle-start.v1",

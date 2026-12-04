@@ -299,8 +299,13 @@ def verify_bound_provider(dest: Path, binding: dict[str, Any]) -> dict[str, Any]
         raise FetchError("bound provider worktree state could not be verified")
     if status.stdout.strip():
         raise FetchError("bound provider has uncommitted or untracked changes")
-    remote = _run_git(["remote", "get-url", "origin"], cwd=dest)
-    observed_repository = remote.stdout.strip() if remote.returncode == 0 else None
+    # Verify the recorded origin. Desktop packages can rewrite its transport
+    # to a bundled mirror while retaining the pinned public repository.
+    remote = _run_git_workspace_proof(
+        ["config", "--local", "--no-includes", "--get-all", "remote.origin.url"], cwd=dest,
+    )
+    urls = remote.stdout.splitlines()
+    observed_repository = urls[0] if remote.returncode == 0 and len(urls) == 1 else None
     if (
         not observed_repository
         or _normalized_repository(observed_repository)

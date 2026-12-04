@@ -207,6 +207,35 @@ class FetchModuleAtShaRealGitTests(unittest.TestCase):
         self.assertEqual(proof["provider_id"], "system-explorer")
         self.assertEqual(proof["verified_provides"], ["software.endpoint.registry"])
 
+    def test_bound_provider_checks_declared_origin_with_offline_mirror(self):
+        dest = self.root / "bound-provider-mirrored"
+        fetch_module_at_sha(str(self.origin), self.sha, dest, dry_run=False)
+        public_origin = "https://example.invalid/system-explorer.git"
+        other_origin = "https://example.invalid/another-module.git"
+        mirror = self.origin.as_uri()
+        self._git(["remote", "set-url", "origin", public_origin], cwd=dest)
+        for url in (public_origin, other_origin):
+            self._git(["config", "--local", "--add", f"url.{mirror}.insteadOf", url], cwd=dest)
+        binding = {
+            "catalog_id": "system-explorer",
+            "repository": public_origin,
+            "commit": self.sha,
+            "placement_id": "software-endpoint-registry",
+            "required_provides": ["software.endpoint.registry"],
+            "provider_manifest": "ellmos-module.v2.json",
+        }
+
+        self.assertEqual(self._git(["remote", "get-url", "origin"], cwd=dest).stdout.strip(), mirror)
+        self.assertEqual(verify_bound_provider(dest, binding)["repository"], public_origin)
+
+        self._git(["remote", "set-url", "origin", other_origin], cwd=dest)
+        self.assertEqual(self._git(["remote", "get-url", "origin"], cwd=dest).stdout.strip(), mirror)
+        with self.assertRaisesRegex(FetchError, "repository"):
+            verify_bound_provider(dest, binding)
+        self._git(["config", "--local", "--add", "remote.origin.url", public_origin], cwd=dest)
+        with self.assertRaisesRegex(FetchError, "repository"):
+            verify_bound_provider(dest, binding)
+
     def test_bound_provider_rejects_an_unproven_capability(self):
         dest = self.root / "bound-provider-missing-capability"
         fetch_module_at_sha(str(self.origin), self.sha, dest, dry_run=False)

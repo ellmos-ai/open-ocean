@@ -1,6 +1,5 @@
 """Ownership checks for the packaged desktop backend bridge."""
 import json
-import threading
 
 import pytest
 
@@ -27,8 +26,6 @@ def test_stop_requires_the_original_instance(tmp_path, monkeypatch, recorded_ins
         assert not calls
 
 def test_closed_desktop_pipe_skips_workspace_creation(tmp_path):
-    closed = threading.Event()
-    closed.set()
     workspace = tmp_path / "workspace"
-    desktop_backend._serve(workspace, tmp_path, closed)
+    desktop_backend._serve(workspace, tmp_path, lambda: True)
     assert not list(tmp_path.iterdir())

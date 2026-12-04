@@ -14,7 +14,7 @@ import re
 import socket
 import subprocess
 import sys
-import threading
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -89,7 +89,7 @@ def _configure_environment(resources: Path, state: Path) -> Path:
 def _git(git: Path, cwd: Path, *args: str) -> str:
     outcome = subprocess.run(
         [str(git), "-C", str(cwd), *args],
-        capture_output=True, check=False, encoding="utf-8",
+        stdin=subprocess.DEVNULL, capture_output=True, check=False, encoding="utf-8",
         errors="replace", timeout=35,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -197,24 +197,36 @@ def _stop_owned_runtime(workspace: Path, instance_id: str) -> None:
             raise DesktopRuntimeError("Die eigene Ocean-Instanz konnte nicht bestätigt beendet werden.")
 
 
-def _parent_exit_signal() -> threading.Event:
-    closed = threading.Event()
+def _parent_has_exited() -> bool:
+    """Check the desktop-owned Windows pipe without reading from Git's stdin."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
 
-    def watch_pipe() -> None:
-        try:
-            while os.read(sys.stdin.fileno(), 4096):
-                pass
-        except OSError:
-            pass
-        finally:
-            closed.set()
+    pipe = msvcrt.get_osfhandle(sys.stdin.fileno())
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    file_type = kernel.GetFileType
+    file_type.argtypes = [wintypes.HANDLE]
+    file_type.restype = wintypes.DWORD
+    if file_type(pipe) != 3:  # FILE_TYPE_PIPE
+        return True
 
-    threading.Thread(target=watch_pipe, name="desktop-stdin", daemon=True).start()
-    return closed
+    peek = kernel.PeekNamedPipe
+    peek.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD,
+    ]
+    peek.restype = wintypes.BOOL
+    if peek(pipe, None, 0, None, None, None):
+        return False
+    error = ctypes.get_last_error()
+    if error in {109, 232, 233}:  # broken pipe, no data, or pipe disconnected
+        return True
+    raise ctypes.WinError(error)
 
 
-def _serve(workspace: Path, resources: Path, parent_closed: threading.Event) -> None:
-    if parent_closed.is_set():
+def _serve(workspace: Path, resources: Path, parent_closed: Callable[[], bool]) -> None:
+    if parent_closed():
         return
     if resources != Path(__file__).resolve().parent:
         raise DesktopRuntimeError("Ocean wurde außerhalb seiner installierten Paketressourcen gestartet.")
@@ -236,7 +248,7 @@ def _serve(workspace: Path, resources: Path, parent_closed: threading.Event) -> 
     with _start_lock(state):
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                if parent_closed.is_set():
+                if parent_closed():
                     return
                 if (workspace / INSTALL_STATE).is_file():
                     result = start_installed_runtime(workspace, host="127.0.0.1", health_timeout=HEALTH_TIMEOUT)
@@ -244,7 +256,7 @@ def _serve(workspace: Path, resources: Path, parent_closed: threading.Event) -> 
                         raise DesktopRuntimeError("Dieser Ocean-Workspace läuft bereits außerhalb der Desktop-App.")
                 else:
                     options = _prepare_package(resources, state, git)
-                    if parent_closed.is_set():
+                    if parent_closed():
                         return
                     with socket.socket() as reservation:
                         reservation.bind(("127.0.0.1", 0))
@@ -263,10 +275,13 @@ def _serve(workspace: Path, resources: Path, parent_closed: threading.Event) -> 
                     or not parsed.port or parsed.path or parsed.query or parsed.fragment
                 ):
                     raise DesktopRuntimeError("Ocean hat keine eigene erreichbare Loopback-Instanz gemeldet.")
-            if not parent_closed.is_set():
+            if not parent_closed():
                 print(json.dumps({"schema": SCHEMA, "status": "ready", "origin": origin}),
                       file=reply_stream, flush=True)
-                parent_closed.wait()
+                # Wait after startup, so the parent pipe cannot overlap
+                # with launching a Git or runtime subprocess.
+                while os.read(sys.stdin.fileno(), 4096):
+                    pass
         finally:
             if instance_id is not None:
                 with contextlib.redirect_stdout(sys.stderr):
@@ -287,7 +302,7 @@ def main() -> int:
         workspace = args.workspace.resolve(strict=False)
         if workspace != args.workspace:
             raise DesktopRuntimeError("Der Ocean-Workspace darf nicht umgeleitet sein.")
-        _serve(workspace, args.resources.resolve(strict=True), _parent_exit_signal())
+        _serve(workspace, args.resources.resolve(strict=True), _parent_has_exited)
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Ocean-Desktop-Laufzeit: {error}", file=sys.stderr)
         return 1

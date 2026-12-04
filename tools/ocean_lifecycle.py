@@ -972,6 +972,7 @@ def _bach_runtime_spec(
         "BACH_SLOTS_CONFIG_PATH": str(data_root / "slots_config.json"),
         "BACH_CATALOG_AI_ROOT": str(catalog_root),
         "BACH_OCEAN_INSTALL_WORKSPACE": str(workspace_root),
+        "BACH_OCEAN_CODE_ROOT": str(Path(__file__).resolve().parents[1]),
         "BACH_CATALOG_SKILLS_REGISTRY": str(catalog_root / "skills" / "registry" / "components.json"),
         "BACH_CATALOG_GITHUBBOT_CONFIG": str(catalog_root / "githubbot" / "config"),
         "BACH_CATALOG_SYNC_ROOT": str(catalog_root / "sync"),

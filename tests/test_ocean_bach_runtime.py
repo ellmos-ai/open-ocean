@@ -119,6 +119,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     # The generated child contract must remain isolated even when the Ocean
     # process itself has a different BACH role in its ambient environment.
     monkeypatch.setenv("BACH_MODE", "worker")
+    monkeypatch.setenv("BACH_OCEAN_CODE_ROOT", "untrusted-ambient-ocean-root")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider, components, gui_root = _components(workspace)
@@ -209,6 +210,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     assert spec["env"]["BACH_CONTROL_HOST"] == "127.0.0.1"
     assert spec["env"]["BACH_CONTROL_PORT"] == "0"
     assert spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
+    assert spec["env"]["BACH_OCEAN_CODE_ROOT"] == str(Path(lifecycle.__file__).resolve().parents[1])
     assert spec["inherit_env"] is False
     assert spec["env"]["ELLMOS_SYSTEM_GUI_DIST"] == str((gui_root / "dist").resolve())
     assert "BACH_HARVEST_LOCK_SCAN" not in spec["env"]

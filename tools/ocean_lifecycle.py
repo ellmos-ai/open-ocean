@@ -700,6 +700,102 @@ def _bach_lock_scanner_path(
         raise LifecycleError("Das komponierte Lock-Master-Paket ist lokal nicht mehr verifizierbar.") from exc
 
 
+def _ensure_bach_lock_roots_file(
+    workspace: Path,
+    state_root: Path,
+    runtime_root: Path,
+    lock_scanner: str,
+) -> Path:
+    """Publish the workspace-bounded Lock-Master configuration without replacing it."""
+    workspace_root = Path(workspace).resolve(strict=True)
+    state_root = _workspace_owned_path(workspace_root, state_root, "BACH lock root")
+    runtime_root = _workspace_owned_path(workspace_root, runtime_root, "BACH lock configuration")
+    scanner = _workspace_owned_path(workspace_root, Path(lock_scanner), "Lock-Master scanner")
+    example_path = scanner.parent / "pure-locking" / "lock_roots.example.json"
+    example_path = _workspace_owned_path(workspace_root, example_path, "Lock-Master root schema")
+    if scanner.is_symlink() or not scanner.is_file() or example_path.is_symlink() or not example_path.is_file():
+        raise LifecycleError("Lock-Master-Scanner oder sein Root-Schema ist nicht verfügbar.")
+    try:
+        example = json.loads(example_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LifecycleError("Das Lock-Master-Root-Schema ist nicht lesbar.") from exc
+    if not isinstance(example, dict):
+        raise LifecycleError("Das Lock-Master-Root-Schema ist ungültig.")
+    default_max_depth = example.get("default_max_depth")
+    shallow_depth = example.get("shallow_depth")
+    skip_dirs = example.get("skip_dirs")
+    if (type(default_max_depth) is not int or default_max_depth < 1
+            or type(shallow_depth) is not int or shallow_depth < 1
+            or not isinstance(skip_dirs, list)
+            or any(not isinstance(item, str) or not item for item in skip_dirs)):
+        raise LifecycleError("Das Lock-Master-Root-Schema enthält ungültige Scan-Grenzen.")
+
+    value = {
+        "_comment": "Ocean-managed BACH runtime roots. State only; do not edit.",
+        "default_max_depth": default_max_depth,
+        "shallow_depth": shallow_depth,
+        "skip_dirs": skip_dirs,
+        "roots": [{"path": str(state_root)}],
+        "caches": [],
+    }
+    target = _workspace_owned_path(workspace_root, runtime_root / "lock-roots.json",
+                                   "BACH lock configuration")
+    payload = (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def verify_existing() -> Path:
+        if target.is_symlink() or not target.is_file():
+            raise LifecycleError("Die vorhandene BACH-Lock-Root-Konfiguration ist keine reguläre Datei.")
+        try:
+            info = target.stat()
+            current = target.read_bytes()
+        except OSError as exc:
+            raise LifecycleError("Die vorhandene BACH-Lock-Root-Konfiguration ist nicht lesbar.") from exc
+        if info.st_nlink != 1 or current != payload:
+            raise LifecycleError("Die vorhandene BACH-Lock-Root-Konfiguration weicht vom verifizierten Workspace ab.")
+        return target
+
+    if target.exists() or target.is_symlink():
+        return verify_existing()
+
+    staging = _workspace_owned_path(
+        workspace_root,
+        runtime_root / f".lock-roots.{uuid.uuid4().hex}.tmp",
+        "BACH lock configuration staging",
+    )
+    fd = None
+    try:
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(staging, target)
+        except FileExistsError:
+            return verify_existing()
+        except OSError as exc:
+            raise LifecycleError("Die BACH-Lock-Root-Konfiguration konnte nicht ohne Überschreiben angelegt werden.") from exc
+        try:
+            staging.unlink()
+        except OSError as exc:
+            # The target is ours, but leaving the staging hard link would make
+            # the published file fail the single-link integrity check.
+            with contextlib.suppress(OSError):
+                target.unlink()
+            raise LifecycleError("Die temporäre BACH-Lock-Root-Datei konnte nicht entfernt werden.") from exc
+        _workspace_owned_path(workspace_root, target, "BACH lock configuration")
+        return verify_existing()
+    except OSError as exc:
+        raise LifecycleError("Die BACH-Lock-Root-Konfiguration konnte nicht erstellt werden.") from exc
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            staging.unlink()
+
+
 def _bach_runtime_spec(
     provider: RuntimeProvider,
     components: list[dict[str, Any]],
@@ -902,6 +998,11 @@ def _bach_runtime_spec(
         _workspace_owned_path(workspace_root, path, "BACH runtime directory")
         path.mkdir(parents=True, exist_ok=True)
         _workspace_owned_path(workspace_root, path, "BACH runtime directory")
+    if lock_scanner is not None:
+        lock_roots_file = _ensure_bach_lock_roots_file(
+            workspace_root, state_root, runtime_root, lock_scanner,
+        )
+        runtime_env["BACH_LOCK_ROOTS_FILE"] = str(lock_roots_file)
     _bootstrap_bach_database(
         python_executable=python_executable,
         workspace_root=workspace_root,

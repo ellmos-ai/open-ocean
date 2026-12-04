@@ -211,6 +211,9 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     assert spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
     assert spec["inherit_env"] is False
     assert spec["env"]["ELLMOS_SYSTEM_GUI_DIST"] == str((gui_root / "dist").resolve())
+    assert "BACH_HARVEST_LOCK_SCAN" not in spec["env"]
+    assert "BACH_LOCK_ROOTS_FILE" not in spec["env"]
+    assert not (workspace / "state" / "runtime" / "lock-roots.json").exists()
     assert str(Path.home() / "OneDrive").casefold() not in json.dumps(spec).casefold()
     plan = lifecycle_plan({"components": components, "composition": {"id": "fixture-bach"}})
     assert plan["runtime"]["id"] == "bach"
@@ -656,13 +659,23 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
     _provider, components, _gui_root = _components(workspace)
     lock_master = workspace / "modules" / "lock-master"
     lock_master.mkdir(parents=True)
+    example_roots = {
+        "_comment": "Fixture with deliberately foreign defaults that must not be copied.",
+        "default_max_depth": 4,
+        "shallow_depth": 2,
+        "skip_dirs": [".git", "node_modules"],
+        "roots": [{"path": "C:/ambient/foreign-root"}],
+        "caches": [{"name": "foreign", "path": "C:/ambient/foreign-cache.md"}],
+        "twin_resolution": {"clone_roots": ["C:/ambient/foreign-clones"]},
+    }
     for relative in (
         "lock_scan.py", "pure-locking/lock_scan.py", "pure-locking/lock_utils.py",
         "pure-locking/lock_roots.example.json",
     ):
         target = lock_master / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("{}\n", encoding="utf-8")
+        content = json.dumps(example_roots) + "\n" if relative.endswith("lock_roots.example.json") else "{}\n"
+        target.write_text(content, encoding="utf-8")
     lock_repo = "https://github.com/ellmos-ai/lock-master.git"
     lock_sha = "e" * 40
     lock_proof = {"head": lock_sha, "repository": lock_repo, "workspace_path": str(lock_master),
@@ -705,6 +718,16 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         assert spec["bind"] == {"host": "127.0.0.1", "port": port}
         assert Path(spec["env"]["BACH_DB"]).is_relative_to(workspace / "state")
         assert spec["env"]["BACH_HARVEST_LOCK_SCAN"] == str(lock_master / "lock_scan.py")
+        roots_path = Path(spec["env"]["BACH_LOCK_ROOTS_FILE"])
+        expected_state = (workspace / "state").resolve()
+        assert roots_path == workspace / "state" / "runtime" / "lock-roots.json"
+        roots_config = json.loads(roots_path.read_text(encoding="utf-8"))
+        assert roots_config["roots"] == [{"path": str(expected_state)}]
+        assert roots_config["caches"] == []
+        assert "twin_resolution" not in roots_config
+        assert "foreign-root" not in roots_path.read_text(encoding="utf-8")
+        assert "foreign-cache" not in roots_path.read_text(encoding="utf-8")
+        assert "foreign-clones" not in roots_path.read_text(encoding="utf-8")
         assert "BACH_LOCK_SCAN" not in spec["env"]
         snapshot_path = (workspace / "state" / "data" / "catalog" / ".MODULES" / "modules.catalog.json")
         snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
@@ -726,12 +749,49 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         restarted_spec = json.loads((workspace / "ocean.runtime-spec.json").read_text(encoding="utf-8"))
         assert restarted_spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
         assert restarted_spec["env"]["BACH_HARVEST_LOCK_SCAN"] == str(lock_master / "lock_scan.py")
+        assert restarted_spec["env"]["BACH_LOCK_ROOTS_FILE"] == str(roots_path)
+        assert json.loads(roots_path.read_text(encoding="utf-8")) == roots_config
         assert "BACH_LOCK_SCAN" not in restarted_spec["env"]
     finally:
         try:
             down_for_workspace(workspace)
         except LifecycleError:
             pass
+
+
+def test_bach_runtime_lock_roots_are_workspace_only_and_no_replace(tmp_path):
+    workspace = tmp_path / "workspace"
+    state = workspace / "state"
+    runtime = state / "runtime"
+    scanner_dir = workspace / "modules" / "lock-master"
+    (scanner_dir / "pure-locking").mkdir(parents=True)
+    runtime.mkdir(parents=True)
+    scanner = scanner_dir / "lock_scan.py"
+    scanner.write_text("# fixture\n", encoding="utf-8")
+    (scanner_dir / "pure-locking" / "lock_roots.example.json").write_text(json.dumps({
+        "default_max_depth": 5,
+        "shallow_depth": 2,
+        "skip_dirs": [".git", "node_modules"],
+        "roots": [{"path": "C:/outside"}],
+        "caches": [{"path": "C:/outside/cache.md"}],
+        "twin_resolution": {"clone_roots": ["C:/outside/clones"]},
+    }), encoding="utf-8")
+
+    config_path = lifecycle._ensure_bach_lock_roots_file(workspace, state, runtime, str(scanner))
+    config_bytes = config_path.read_bytes()
+    config = json.loads(config_bytes)
+    assert config["roots"] == [{"path": str(state.resolve())}]
+    assert config["caches"] == []
+    assert "twin_resolution" not in config
+    assert config["default_max_depth"] == 5
+    assert config["shallow_depth"] == 2
+    assert config_path.stat().st_nlink == 1
+    assert lifecycle._ensure_bach_lock_roots_file(workspace, state, runtime, str(scanner)).read_bytes() == config_bytes
+
+    config_path.write_text("foreign\n", encoding="utf-8")
+    with pytest.raises(LifecycleError, match="weicht vom verifizierten Workspace ab"):
+        lifecycle._ensure_bach_lock_roots_file(workspace, state, runtime, str(scanner))
+    assert config_path.read_text(encoding="utf-8") == "foreign\n"
 
 
 def test_bach_lock_scanner_binding_requires_exact_fetched_source(tmp_path, monkeypatch):

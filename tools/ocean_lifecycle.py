@@ -788,6 +788,11 @@ def _bach_runtime_spec(
         "PYTHONPATH": str(system_root.resolve(strict=False)),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUTF8": "1",
+        # This provider is a workspace-owned standalone runtime. BACH's
+        # native task client requires this explicit mode before it permits
+        # local task acquisition; inherit_env=False prevents ambient role
+        # settings from selecting another authority.
+        "BACH_MODE": "isolated",
         "BACH_DB": str((data_root / "bach.db").resolve(strict=False)),
         "BACH_DATA_DIR": str(data_root),
         "BACH_RUNTIME_DIR": str(runtime_root),

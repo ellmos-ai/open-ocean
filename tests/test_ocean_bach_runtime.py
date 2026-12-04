@@ -115,6 +115,9 @@ a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
 def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     tmp_path, monkeypatch, linked_python, isolated, with_control,
 ):
+    # The generated child contract must remain isolated even when the Ocean
+    # process itself has a different BACH role in its ambient environment.
+    monkeypatch.setenv("BACH_MODE", "worker")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider, components, gui_root = _components(workspace)
@@ -174,6 +177,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
         assert Path(spec["env"][key]).resolve().is_relative_to((workspace / "state").resolve())
     assert Path(spec["env"]["ELLMOS_SYSTEM_GUI_DIST"]).resolve().is_relative_to(workspace.resolve())
     assert spec["env"]["BACH_IDLE_WORKER"] == "0"
+    assert spec["env"]["BACH_MODE"] == "isolated"
     assert spec["env"]["BACH_ALLOW_ONEDRIVE_DB_FALLBACK"] == "0"
     assert spec["env"]["BACH_CONTROL_HOST"] == "127.0.0.1"
     assert spec["env"]["BACH_CONTROL_PORT"] == "0"

@@ -8,6 +8,7 @@ the missing product concern: selecting and operating one declared ``runtime.host
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -1295,7 +1296,7 @@ def _health(health_url: str, timeout: float = 1.0) -> bool:
     try:
         with urllib.request.urlopen(health_url, timeout=timeout) as response:
             return response.status == 200
-    except (OSError, urllib.error.URLError, urllib.error.HTTPError):
+    except (OSError, urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException):
         return False
 
 

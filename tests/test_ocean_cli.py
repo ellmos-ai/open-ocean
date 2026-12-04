@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -661,6 +662,67 @@ def test_up_status_down_runs_one_real_sandboxed_runtime_round_trip(tmp_path):
                    for item in restarted_projection["items"])
     finally:
         _run_ocean("down", "--workspace", str(fixture["workspace"]), "--json")
+
+
+def test_health_treats_invalid_http_status_line_as_not_ready(monkeypatch):
+    def malformed_response(*_args, **_kwargs):
+        raise http.client.BadStatusLine("GET /api/health HTTP/1.1")
+
+    monkeypatch.setattr(ocean_lifecycle.urllib.request, "urlopen", malformed_response)
+
+    assert ocean_lifecycle._health("http://127.0.0.1:8000/api/health", timeout=0.1) is False
+
+
+def test_bad_health_status_line_uses_deadline_stop_path_without_process_or_port(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_path = workspace / RUNTIME_STATE
+    actions = []
+    terminated = []
+
+    class FakeSupervisor:
+        pid = 12345
+
+        def __init__(self, command, **_kwargs):
+            spec = json.loads(Path(command[command.index("--spec") + 1]).read_text(encoding="utf-8"))
+            state_path.write_text(json.dumps({
+                "instance_id": spec["instance_id"], "status": "running",
+            }), encoding="utf-8")
+
+        def poll(self):
+            return None
+
+    def control_request(_state, action, **_kwargs):
+        actions.append(action)
+        if action == "stop":
+            state_path.write_text(json.dumps({"instance_id": _state["instance_id"], "status": "stopped"}),
+                                  encoding="utf-8")
+            return {"status": "stopped"}
+        return {"status": "running"}
+
+    def malformed_response(*_args, **_kwargs):
+        raise http.client.BadStatusLine("GET /api/health HTTP/1.1")
+
+    monkeypatch.setattr(ocean_lifecycle, "_assert_runtime_start_available", lambda *_a, **_k: None)
+    monkeypatch.setattr(ocean_lifecycle, "_runtime_spec_for_provider", lambda *_a, **_k: {
+        "health_url": "http://127.0.0.1:8000/api/health", "bind": {"host": "127.0.0.1", "port": 8000},
+    })
+    monkeypatch.setattr(ocean_lifecycle, "_write_json_private",
+                        lambda path, payload: path.write_text(json.dumps(payload), encoding="utf-8"))
+    monkeypatch.setattr(ocean_lifecycle.subprocess, "Popen", FakeSupervisor)
+    monkeypatch.setattr(ocean_lifecycle, "_control_request", control_request)
+    monkeypatch.setattr(ocean_lifecycle, "_terminate_supervisor", lambda _process: terminated.append(True))
+    monkeypatch.setattr(ocean_lifecycle.urllib.request, "urlopen", malformed_response)
+
+    with pytest.raises(LifecycleError, match="keinen grünen Health-Status"):
+        ocean_lifecycle._start_runtime_locked(
+            RuntimeProvider("fixture", "module:fixture", workspace, {}, None, {}), [], workspace,
+            workspace / "manifest.json", host="127.0.0.1", port=8000, startup_timeout=0.01,
+        )
+
+    assert actions == ["status", "stop"]
+    assert json.loads(state_path.read_text(encoding="utf-8"))["status"] == "stopped"
+    assert terminated == [True]
 
 
 def test_health_timeout_is_configurable_and_names_an_empty_runtime_log(tmp_path):

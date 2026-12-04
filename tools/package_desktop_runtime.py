@@ -27,6 +27,15 @@ def _keep_git_repository_after_packaging(git: Path, repo: Path, commit: str) -> 
     git_dir = repo / ".git"
     if not git_dir.is_dir() or git_dir.resolve(strict=True) != git_dir:
         raise DesktopRuntimeError(f"Die Paketquelle {repo.name} benötigt ein eigenes Git-Verzeichnis.")
+    objects = git_dir / "objects"
+    if (
+        (objects / "info" / "alternates").exists()
+        or (objects / "info" / "http-alternates").exists()
+        or any((objects / "pack").glob("*.promisor"))
+    ):
+        raise DesktopRuntimeError(
+            f"Die Paketquelle {repo.name} benötigt einen vollständigen, unabhängigen Git-Objektspeicher."
+        )
     ref = "refs/ocean-desktop/package"
     if (git_dir / ref).resolve(strict=False) != git_dir / ref:
         raise DesktopRuntimeError(f"Die Git-Referenz der Paketquelle {repo.name} ist umgeleitet.")

@@ -60,3 +60,9 @@ def test_packaged_detached_git_sources_survive_file_only_copy(tmp_path):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
     assert desktop_backend._git(git, installed, "rev-parse", "HEAD") == commit
+
+    alternates = installed / ".git" / "objects" / "info" / "alternates"
+    alternates.parent.mkdir(parents=True, exist_ok=True)
+    alternates.write_text((source / ".git" / "objects").as_posix() + "\n", encoding="utf-8")
+    with pytest.raises(desktop_backend.DesktopRuntimeError, match="unabhängigen Git-Objektspeicher"):
+        _keep_git_repository_after_packaging(git, installed, commit)

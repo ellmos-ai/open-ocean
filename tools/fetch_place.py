@@ -47,6 +47,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -115,6 +116,7 @@ class FetchOutcome:
     ref: str                # "module:<id>"
     action: str              # see _ACTIONS below
     detail: dict[str, Any] = field(default_factory=dict)
+    created_identity: tuple[int, int] | None = field(default=None, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {"ref": self.ref, "action": self.action, "detail": self.detail}
@@ -249,6 +251,34 @@ def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
     )
 
 
+def _run_git_workspace_proof(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    """Read workspace Git identity without ambient GIT_* or user/system config."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    # A deterministic platform normalization keeps a checkout created with
+    # the caller's usual autocrlf setting clean without trusting that setting
+    # for repository identity or status evidence.
+    autocrlf = "true" if os.name == "nt" else "input"
+    return subprocess.run(
+        ["git", "-c", f"core.autocrlf={autocrlf}", *args], cwd=cwd, env=env,
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+
+
+def _unredirected_directory_identity(path: Path) -> tuple[int, int]:
+    info = path.lstat()
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or path.is_symlink()
+        or getattr(info, "st_file_attributes", 0) & reparse_flag
+    ):
+        raise FetchError(f"not an unredirected directory: {path}")
+    return info.st_dev, info.st_ino
+
+
 def _normalized_repository(value: str) -> str:
     return value.strip().replace("\\", "/").rstrip("/").removesuffix(".git").casefold()
 
@@ -306,6 +336,88 @@ def verify_bound_provider(dest: Path, binding: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def _safe_catalog_id(value: Any) -> bool:
+    reserved_windows_names = {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        *(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)),
+    }
+    return (
+        isinstance(value, str) and bool(value) and value not in {".", ".."}
+        and "/" not in value and "\\" not in value and "\0" not in value
+        and not any(ord(char) < 32 or char in '<>:"|?*' for char in value)
+        and not value.endswith((".", " "))
+        and value.split(".", 1)[0].upper() not in reserved_windows_names
+    )
+
+
+def verify_fetched_workspace_module(
+    dest: Path, workspace: Path, catalog_id: str, repository: str, commit: str,
+) -> dict[str, str]:
+    """Verify a newly fetched, unbound non-runtime module before resolution.
+
+    This proof is deliberately narrower than the v2 provider binding used by
+    runtime.host: it verifies only exact catalog Git identity and the fresh
+    checkout's workspace placement. Existing directories are never adopted.
+    """
+    if not _safe_catalog_id(catalog_id):
+        raise FetchError("unsafe catalog module ID for workspace placement")
+    try:
+        workspace_root = Path(workspace).resolve(strict=True)
+        if not workspace_root.is_dir():
+            raise FetchError("workspace is not a directory")
+        modules_root = workspace_root / "modules"
+        if modules_root.resolve(strict=False) != modules_root:
+            raise FetchError("workspace modules path is redirected")
+        expected_dest = modules_root / catalog_id
+        _unredirected_directory_identity(dest)
+        resolved_dest = dest.resolve(strict=True)
+        if os.path.normcase(str(resolved_dest)) != os.path.normcase(str(expected_dest)):
+            raise FetchError("fetched module is not the exact direct child of workspace/modules")
+        git_dir = resolved_dest / ".git"
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            raise FetchError("fetched module does not own a standalone Git repository")
+        resolved_git_dir = git_dir.resolve(strict=True)
+        if os.path.normcase(str(resolved_git_dir)) != os.path.normcase(str(git_dir)):
+            raise FetchError("fetched module Git directory is redirected outside its checkout")
+        _unredirected_directory_identity(git_dir)
+        actual_git_dir = _run_git_workspace_proof(["rev-parse", "--absolute-git-dir"], cwd=resolved_dest)
+        if (
+            actual_git_dir.returncode != 0
+            or Path(actual_git_dir.stdout.strip()).resolve(strict=True) != resolved_git_dir
+        ):
+            raise FetchError("fetched module Git directory is not its own repository")
+        top = _run_git_workspace_proof(["rev-parse", "--show-toplevel"], cwd=resolved_dest)
+        if (
+            top.returncode != 0
+            or os.path.normcase(str(Path(top.stdout.strip()).resolve(strict=True)))
+            != os.path.normcase(str(resolved_dest))
+        ):
+            raise FetchError("fetched module Git root does not match its workspace placement")
+    except (OSError, RuntimeError) as exc:
+        raise FetchError(f"workspace module path could not be verified: {exc}") from exc
+
+    head = _run_git_workspace_proof(["rev-parse", "HEAD"], cwd=resolved_dest)
+    if head.returncode != 0 or head.stdout.strip() != commit:
+        raise FetchError("fetched module HEAD does not match the catalog commit pin")
+    status = _run_git_workspace_proof(["status", "--porcelain=v1", "--untracked-files=all"], cwd=resolved_dest)
+    if status.returncode != 0 or status.stdout.strip():
+        raise FetchError("fetched workspace module is not clean")
+    origin = _run_git_workspace_proof(["remote", "get-url", "origin"], cwd=resolved_dest)
+    observed_repository = origin.stdout.strip() if origin.returncode == 0 else None
+    if (
+        not observed_repository
+        or _normalized_repository(observed_repository) != _normalized_repository(repository)
+    ):
+        raise FetchError("fetched module origin does not match the catalog repository")
+    return {
+        "head": head.stdout.strip(),
+        "repository": observed_repository,
+        "workspace_path": str(resolved_dest),
+        "git_root": str(resolved_dest),
+        "clean": "true",
+    }
+
+
 def fetch_module_at_sha(repository_url: str, sha: str, dest: Path, *, dry_run: bool) -> FetchOutcome:
     """Clone exactly `sha` from `repository_url` into `dest` via a shallow
     fetch-by-commit (no branch name involved at any point, so there is no
@@ -320,6 +432,7 @@ def fetch_module_at_sha(repository_url: str, sha: str, dest: Path, *, dry_run: b
         return FetchOutcome("", "planned", {"repository": repository_url, "sha": sha, "dest": str(dest)})
 
     dest.mkdir(parents=True)
+    created_identity: tuple[int, int] | None = None
     try:
         steps = [
             ["init", "-q"],
@@ -341,13 +454,61 @@ def fetch_module_at_sha(repository_url: str, sha: str, dest: Path, *, dry_run: b
                 f"post-checkout HEAD {landed_sha!r} does not match the pinned SHA {sha!r} -- "
                 "refusing to leave a mismatched checkout in place"
             )
+        created_identity = _unredirected_directory_identity(dest)
     except FetchError as exc:
         try:
             force_rmtree(dest)
         except OSError as cleanup_exc:
             raise FetchError(f"{exc}; cleanup of partial destination {dest} failed: {cleanup_exc}") from cleanup_exc
         raise
-    return FetchOutcome("", "fetched", {"repository": repository_url, "sha": sha, "dest": str(dest), "head": landed_sha})
+    return FetchOutcome(
+        "", "fetched", {"repository": repository_url, "sha": sha, "dest": str(dest), "head": landed_sha},
+        created_identity=created_identity,
+    )
+
+
+def _remove_failed_workspace_fetch(
+    dest: Path, workspace: Path, catalog_id: str, repository: str, commit: str,
+    created_identity: tuple[int, int] | None,
+) -> None:
+    """Remove only the same clean checkout created by this fetch transaction."""
+    if created_identity is None:
+        raise FetchError("created checkout identity is unavailable; refusing cleanup")
+    workspace_root = Path(workspace).resolve(strict=True)
+    modules_root = workspace_root / "modules"
+    _unredirected_directory_identity(modules_root)
+    if modules_root.resolve(strict=True) != modules_root:
+        raise FetchError("workspace modules path is redirected; refusing cleanup")
+    expected_dest = modules_root / catalog_id
+    if os.path.normcase(str(dest)) != os.path.normcase(str(expected_dest)):
+        raise FetchError("checkout path changed; refusing cleanup")
+    if _unredirected_directory_identity(dest) != created_identity:
+        raise FetchError("checkout identity changed; refusing cleanup")
+    if os.path.normcase(str(dest.resolve(strict=True))) != os.path.normcase(str(expected_dest)):
+        raise FetchError("checkout path is redirected; refusing cleanup")
+    git_dir = dest / ".git"
+    _unredirected_directory_identity(git_dir)
+    if git_dir.resolve(strict=True) != git_dir:
+        raise FetchError("checkout Git directory is redirected; refusing cleanup")
+    actual_git_dir = _run_git_workspace_proof(["rev-parse", "--absolute-git-dir"], cwd=dest)
+    top = _run_git_workspace_proof(["rev-parse", "--show-toplevel"], cwd=dest)
+    head = _run_git_workspace_proof(["rev-parse", "HEAD"], cwd=dest)
+    status = _run_git_workspace_proof(["status", "--porcelain=v1", "--untracked-files=all"], cwd=dest)
+    origin = _run_git_workspace_proof(["remote", "get-url", "origin"], cwd=dest)
+    observed_origin = origin.stdout.strip() if origin.returncode == 0 else None
+    if (
+        actual_git_dir.returncode != 0
+        or Path(actual_git_dir.stdout.strip()).resolve(strict=True) != git_dir.resolve(strict=True)
+        or top.returncode != 0
+        or os.path.normcase(str(Path(top.stdout.strip()).resolve(strict=True)))
+        != os.path.normcase(str(dest.resolve(strict=True)))
+        or head.returncode != 0 or head.stdout.strip() != commit
+        or status.returncode != 0 or status.stdout.strip()
+        or not observed_origin
+        or _normalized_repository(observed_origin) != _normalized_repository(repository)
+    ):
+        raise FetchError("checkout no longer matches the clean fetched pin; refusing cleanup")
+    force_rmtree(dest)
 
 
 def _place_resolved_module(comp: Any, dest_root: Path, *, apply: bool) -> FetchOutcome:
@@ -558,7 +719,7 @@ def plan_and_fetch(
             outcomes.append(_place_resolved_module(comp, dest_root, apply=apply))
             continue
         catalog_id = comp.detail.get("catalog_id")
-        if not catalog_id:
+        if not _safe_catalog_id(catalog_id) or comp.ref != f"module:{catalog_id}":
             outcomes.append(FetchOutcome(comp.ref, "no-catalog-entry", dict(comp.detail)))
             continue
         if comp.detail.get("source_type") != "git-repository":
@@ -576,18 +737,64 @@ def plan_and_fetch(
                 },
             ))
             continue
+        source = entry.get("source_of_truth") if isinstance(entry.get("source_of_truth"), dict) else {}
+        catalog_repository = source.get("repository")
+        if source.get("type") != "git-repository":
+            outcomes.append(FetchOutcome(
+                comp.ref, "unfetchable-source-type", {"catalog_id": catalog_id, "source_type": source.get("type")},
+            ))
+            continue
+        component_repository = comp.detail.get("repository")
+        if (
+            not isinstance(catalog_repository, str) or not catalog_repository.strip()
+            or not isinstance(component_repository, str)
+            or _normalized_repository(component_repository) != _normalized_repository(catalog_repository)
+        ):
+            outcomes.append(FetchOutcome(
+                comp.ref,
+                "failed",
+                {
+                    "reason": "component repository does not match the exact pinned catalog source",
+                    "catalog_repository": catalog_repository,
+                    "component_repository": component_repository,
+                },
+            ))
+            continue
         dest = dest_root / catalog_id
-        if dest.exists():
+        workspace_root = Path(workspace).resolve(strict=False)
+        modules_root = workspace_root / "modules"
+        if modules_root.resolve(strict=False) != modules_root:
+            outcomes.append(FetchOutcome(comp.ref, "failed", {"reason": "workspace modules path is redirected"}))
+            continue
+        if dest.exists() or dest.is_symlink():
             outcomes.append(FetchOutcome(comp.ref, "skipped-present-in-workspace", {"dest": str(dest)}))
             continue
-        if not repository_url:
-            outcomes.append(FetchOutcome(comp.ref, "failed", {"reason": "no repository URL in catalog entry"}))
-            continue
         try:
-            outcome = fetch_module_at_sha(repository_url, sha, dest, dry_run=not apply)
+            outcome = fetch_module_at_sha(catalog_repository, sha, dest, dry_run=not apply)
         except FetchError as exc:
             outcomes.append(FetchOutcome(comp.ref, "failed", {"error": str(exc)}))
             continue
         outcome.ref = comp.ref
+        outcome.detail.update({"catalog_id": catalog_id, "pin_source": "module-catalog"})
+        if apply and outcome.action == "fetched":
+            try:
+                proof = verify_fetched_workspace_module(dest, workspace_root, catalog_id, catalog_repository, sha)
+            except FetchError as exc:
+                try:
+                    _remove_failed_workspace_fetch(
+                        dest, workspace_root, catalog_id, catalog_repository, sha, outcome.created_identity,
+                    )
+                    cleanup = "removed-owned-checkout"
+                except (FetchError, OSError) as cleanup_exc:
+                    exc = FetchError(f"{exc}; cleanup refused or failed: {cleanup_exc}")
+                    cleanup = "preserved-checkout"
+                outcomes.append(FetchOutcome(
+                    comp.ref, "failed", {"error": str(exc), "unresolved": True, "cleanup": cleanup},
+                ))
+                continue
+            outcome.detail["verification"] = proof
+            comp.status = "resolved"
+            comp.detail["local_path"] = proof["workspace_path"]
+            comp.detail["present_locally"] = True
         outcomes.append(outcome)
     return outcomes

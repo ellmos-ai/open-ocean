@@ -20,6 +20,21 @@ from tools.desktop_backend import (
 from tools.ocean_lifecycle import _read_json, _write_json_atomic
 
 
+def _keep_git_repository_after_packaging(git: Path, repo: Path, commit: str) -> None:
+    # NSIS copies resource files and creates their parent directories. A
+    # detached, shallow source can have an empty refs/ tree, which Git still
+    # requires to recognize the repository after that copy.
+    git_dir = repo / ".git"
+    if not git_dir.is_dir() or git_dir.resolve(strict=True) != git_dir:
+        raise DesktopRuntimeError(f"Die Paketquelle {repo.name} benötigt ein eigenes Git-Verzeichnis.")
+    ref = "refs/ocean-desktop/package"
+    if (git_dir / ref).resolve(strict=False) != git_dir / ref:
+        raise DesktopRuntimeError(f"Die Git-Referenz der Paketquelle {repo.name} ist umgeleitet.")
+    _git(git, repo, "update-ref", ref, commit)
+    if not (git_dir / ref).is_file():
+        raise DesktopRuntimeError(f"Die Paketquelle {repo.name} benötigt eine Git-Referenz als Datei.")
+
+
 def prepare_resources(resources: Path) -> dict:
     resources = resources.resolve(strict=True)
     git = _package_path(resources, "git/cmd/git.exe")
@@ -51,6 +66,9 @@ def prepare_resources(resources: Path) -> dict:
     bach_commit = _git(git, bach, "rev-parse", "HEAD")
     if bach_commit != rows["bach"]["commit_sha"] or bach_commit != bindings["bindings"]["module:bach"]["commit"]:
         raise DesktopRuntimeError("Die BACH-Quelle stimmt nicht mit Katalog und Bindung überein.")
+    ocean_commit = _git(git, ocean_source, "rev-parse", "HEAD")
+    recipe_commit = _git(git, recipe, "rev-parse", "HEAD")
+    packaged_repos = [(ocean_source, ocean_commit), (recipe, recipe_commit), (bach, bach_commit)]
     mirrors = {}
     for entry in sorted(mirrors_dir.iterdir()):
         if not entry.is_dir():
@@ -60,14 +78,18 @@ def prepare_resources(resources: Path) -> dict:
         if commit != rows[entry.name]["commit_sha"]:
             raise DesktopRuntimeError(f"Die Paketquelle stimmt nicht mit dem Modulkatalog überein: {entry.name}.")
         mirrors[entry.name] = commit
+        packaged_repos.append((mirror, commit))
     if not mirrors:
         raise DesktopRuntimeError("Das Ocean-Paket enthält keine lokalen Modulquellen.")
 
+    for repo, commit in packaged_repos:
+        _keep_git_repository_after_packaging(git, repo, commit)
+
     index = {
         "schema": RESOURCE_SCHEMA,
-        "ocean_commit": _git(git, ocean_source, "rev-parse", "HEAD"),
+        "ocean_commit": ocean_commit,
         "bach_commit": bach_commit,
-        "recipe_commit": _git(git, recipe, "rev-parse", "HEAD"),
+        "recipe_commit": recipe_commit,
         "gui_source_commit": gui_commit,
         "public_module_pins": mirrors,
         "input_sha256": input_hashes,

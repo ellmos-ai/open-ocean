@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -124,12 +125,18 @@ def _rewrite_contract(fixture: dict[str, Path | dict]) -> None:
 
 def test_exact_source_pins_return_a_portable_verification_receipt(tmp_path: Path):
     fixture = _fixture(tmp_path)
+    recipe = fixture["recipe"]
+    assert isinstance(recipe, Path)
+    tracked = recipe / "manifests" / "skills.registry.crosswalk.v1.json"
+    previous_time = tracked.stat()
+    os.utime(tracked, ns=(previous_time.st_atime_ns, previous_time.st_mtime_ns - 10_000_000_000))
+    index = recipe / ".git/index"
+    index_snapshot = index.read_bytes()
 
     verification = verify_source_pins(
-        fixture["contract_path"],
-        fixture["recipe"],
-        fixture["registry"],
+        fixture["contract_path"], recipe, fixture["registry"],
     )
+    assert index.read_bytes() == index_snapshot
     receipt = verification.receipt
 
     contract = fixture["contract"]

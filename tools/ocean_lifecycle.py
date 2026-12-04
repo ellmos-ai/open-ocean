@@ -663,6 +663,42 @@ def _bach_import_roots(
     return roots
 
 
+def _bach_lock_scanner_path(
+    workspace: Path,
+    components: list[dict[str, Any]],
+    fetch_receipts: list[dict[str, Any]] | None,
+) -> str | None:
+    """Use Lock-Master only from its exact, clean fetched workspace checkout."""
+    selected = [item for item in components if item.get("ref") == "module:lock-master"
+                and item.get("status") == "resolved"]
+    fetched = [item for item in (fetch_receipts or []) if item.get("ref") == "module:lock-master"
+               and item.get("action") == "fetched"]
+    if not selected or not fetched:
+        return None
+    if len(selected) != 1 or len(fetched) != 1:
+        raise LifecycleError("Lock-Master ist nicht eindeutig an diese BACH-Komposition gebunden.")
+    try:
+        source = bound_module_dir(selected[0], "lock-master", workspace / "modules")
+        detail = fetched[0]["detail"]
+        repository = selected[0]["detail"]["repository"]
+        proof = verify_fetched_workspace_module(source, workspace, "lock-master", repository, detail["sha"])
+        if proof != detail.get("verification"):
+            raise ValueError("lock-master-source-proof-mismatch")
+        scanner = source / "lock_scan.py"
+        canonical_files = (
+            scanner,
+            source / "pure-locking" / "lock_scan.py",
+            source / "pure-locking" / "lock_utils.py",
+            source / "pure-locking" / "lock_roots.example.json",
+        )
+        for path in canonical_files:
+            if path.is_symlink() or path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError("invalid-lock-master-scanner-path")
+        return str(scanner)
+    except (OSError, ValueError, KeyError, TypeError, FetchError) as exc:
+        raise LifecycleError("Das komponierte Lock-Master-Paket ist lokal nicht mehr verifizierbar.") from exc
+
+
 def _bach_runtime_spec(
     provider: RuntimeProvider,
     components: list[dict[str, Any]],
@@ -767,6 +803,7 @@ def _bach_runtime_spec(
     if not workspace_root.is_dir():
         raise LifecycleError("BACH benötigt einen vorhandenen Workspace-Ordner.")
     import_roots = _bach_import_roots(system_root, workspace_root, components, fetch_receipts)
+    lock_scanner = _bach_lock_scanner_path(workspace_root, components, fetch_receipts)
     state_root = workspace_root / "state"
     home_root = state_root / "home"
     local_root = state_root / "local"
@@ -848,6 +885,8 @@ def _bach_runtime_spec(
         "BACH_CONTROL_ALLOW_REMOTE": "0",
         "ELLMOS_SYSTEM_GUI_DIST": str((gui_root / "dist").resolve(strict=False)),
     }
+    if lock_scanner is not None:
+        runtime_env["BACH_HARVEST_LOCK_SCAN"] = lock_scanner
     # POSIX virtual environments use a symlink beside pyvenv.cfg. Executing
     # the link target directly loses the environment and its dependencies.
     python_executable = Path(sys.executable).absolute()

@@ -573,6 +573,8 @@ def test_missing_bach_web_dependencies_fail_before_runtime_launch(tmp_path):
 def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    monkeypatch.setenv("BACH_HARVEST_LOCK_SCAN", "C:/ambient/lock_scan.py")
+    monkeypatch.setenv("BACH_LOCK_SCAN", "C:/ambient/generic-lock-scan.py")
     modules_catalog = workspace / "modules.json"
     modules_catalog.write_text(json.dumps({"modules": [
         {
@@ -591,6 +593,25 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         },
     ]}), encoding="utf-8")
     _provider, components, _gui_root = _components(workspace)
+    lock_master = workspace / "modules" / "lock-master"
+    lock_master.mkdir(parents=True)
+    for relative in (
+        "lock_scan.py", "pure-locking/lock_scan.py", "pure-locking/lock_utils.py",
+        "pure-locking/lock_roots.example.json",
+    ):
+        target = lock_master / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}\n", encoding="utf-8")
+    lock_repo = "https://github.com/ellmos-ai/lock-master.git"
+    lock_sha = "e" * 40
+    lock_proof = {"head": lock_sha, "repository": lock_repo, "workspace_path": str(lock_master),
+                  "git_root": str(lock_master), "clean": "true"}
+    components.append({"ref": "module:lock-master", "kind": "module", "status": "resolved",
+                       "detail": {"catalog_id": "lock-master", "local_path": str(lock_master),
+                                  "repository": lock_repo}})
+    fetch_receipt = {"ref": "module:lock-master", "action": "fetched",
+                     "detail": {"sha": lock_sha, "verification": lock_proof}}
+    monkeypatch.setattr(lifecycle, "verify_fetched_workspace_module", lambda *args: lock_proof)
     monkeypatch.setattr(lifecycle, "verify_installed_gui", lambda *_: SimpleNamespace(installed_verified=True))
     monkeypatch.setattr(lifecycle, "verify_bound_provider", lambda path, binding: binding["verification"])
     monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
@@ -603,7 +624,7 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
     transaction = {
         "composition": {"id": "fixture-bach", "mode": "test", "schema": "fixture"},
         "components": components,
-        "fetch": [],
+        "fetch": [fetch_receipt],
     }
     monkeypatch.setattr(lifecycle, "run_transaction", lambda **_kwargs: transaction)
     up = up_from_paths(
@@ -622,6 +643,8 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         assert up["runtime"]["status"] == "running"
         assert spec["bind"] == {"host": "127.0.0.1", "port": port}
         assert Path(spec["env"]["BACH_DB"]).is_relative_to(workspace / "state")
+        assert spec["env"]["BACH_HARVEST_LOCK_SCAN"] == str(lock_master / "lock_scan.py")
+        assert "BACH_LOCK_SCAN" not in spec["env"]
         snapshot_path = (workspace / "state" / "data" / "catalog" / ".MODULES" / "modules.catalog.json")
         snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
         assert [row["id"] for row in snapshot["modules"]] == ["bach"]
@@ -641,11 +664,44 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         assert snapshot_path.is_file()
         restarted_spec = json.loads((workspace / "ocean.runtime-spec.json").read_text(encoding="utf-8"))
         assert restarted_spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
+        assert restarted_spec["env"]["BACH_HARVEST_LOCK_SCAN"] == str(lock_master / "lock_scan.py")
+        assert "BACH_LOCK_SCAN" not in restarted_spec["env"]
     finally:
         try:
             down_for_workspace(workspace)
         except LifecycleError:
             pass
+
+
+def test_bach_lock_scanner_binding_requires_exact_fetched_source(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    source = workspace / "modules" / "lock-master"
+    for relative in (
+        "lock_scan.py", "pure-locking/lock_scan.py", "pure-locking/lock_utils.py",
+        "pure-locking/lock_roots.example.json",
+    ):
+        target = source / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}\n", encoding="utf-8")
+    repository = "https://github.com/ellmos-ai/lock-master.git"
+    sha = "e" * 40
+    proof = {"head": sha, "repository": repository, "workspace_path": str(source),
+             "git_root": str(source), "clean": "true"}
+    component = {"ref": "module:lock-master", "kind": "module", "status": "resolved",
+                 "detail": {"catalog_id": "lock-master", "local_path": str(source),
+                            "repository": repository}}
+    receipt = {"ref": "module:lock-master", "action": "fetched",
+               "detail": {"sha": sha, "verification": proof}}
+    monkeypatch.setattr(lifecycle, "verify_fetched_workspace_module", lambda *args: proof)
+
+    assert lifecycle._bach_lock_scanner_path(workspace, [component], None) is None
+    assert lifecycle._bach_lock_scanner_path(workspace, [], [receipt]) is None
+    assert lifecycle._bach_lock_scanner_path(workspace, [component], [receipt]) == str(source / "lock_scan.py")
+
+    mismatched = json.loads(json.dumps(receipt))
+    mismatched["detail"]["verification"]["head"] = "f" * 40
+    with pytest.raises(LifecycleError, match="Lock-Master-Paket ist lokal nicht mehr verifizierbar"):
+        lifecycle._bach_lock_scanner_path(workspace, [component], [mismatched])
 
 
 def test_incomplete_plan_does_not_replace_existing_bach_catalog_snapshot(tmp_path, monkeypatch):

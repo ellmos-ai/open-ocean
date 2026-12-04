@@ -175,6 +175,7 @@ _ACTIONS = {
     "planned": "dry-run: this is what --apply would do (no git command has been run)",
     "fetched": "git fetch+checkout at the pinned SHA succeeded",
     "present-pinned-provider": "the exact OCEAN-bound provider commit, identity, repository, and capabilities are already present",
+    "runtime-provider-requires-binding": "a runtime.host module requires an exact component binding and provider-manifest verification",
     "skipped-present-in-workspace": "the workspace destination for this module already exists -- never overwrite",
     "placed": "a Resolve-found module with no exact binding was copied into this workspace's modules/ tree so "
               "the runtime never has to import it from wherever Resolve originally found it "
@@ -434,6 +435,13 @@ def plan_and_fetch(
         if comp.kind != "module":
             continue
         binding = comp.detail.get("binding")
+        if "runtime.host" in (comp.detail.get("provides") or []) and not isinstance(binding, dict):
+            outcomes.append(FetchOutcome(
+                comp.ref,
+                "runtime-provider-requires-binding",
+                {"reason": "runtime.host requires an exact v2 provider-manifest binding"},
+            ))
+            continue
         if isinstance(binding, dict):
             catalog_id = comp.detail.get("catalog_id")
             entry = modules_by_id.get(catalog_id, {})

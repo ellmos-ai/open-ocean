@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -13,15 +14,18 @@ from unittest.mock import patch
 import pytest
 
 import tools.ocean_lifecycle as lifecycle
+from tools.fetch_place import plan_and_fetch
 from tools.ocean_lifecycle import (
     LifecycleError,
     RuntimeProvider,
     _bach_runtime_spec,
     down_for_workspace,
     lifecycle_plan,
+    select_runtime_provider,
     start_installed_runtime,
     status_for_workspace,
     up_from_paths,
+    _workspace_owned_path,
 )
 
 
@@ -71,6 +75,22 @@ a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
                 "local_path": str(module),
                 "provides": ["runtime.host"],
                 "entrypoints": {"service": "gui.server"},
+                "binding": {
+                    "catalog_id": "bach",
+                    "repository": "https://example.invalid/bach.git",
+                    "commit": "c" * 40,
+                    "placement_id": "bach",
+                    "required_provides": ["runtime.host"],
+                    "provider_manifest": "ellmos-module.v2.json",
+                    "provider_verified": True,
+                    "verification": {
+                        "head": "c" * 40,
+                        "repository": "https://example.invalid/bach.git",
+                        "provider_id": "bach",
+                        "verified_provides": ["runtime.host"],
+                        "manifest": str(module / "ellmos-module.v2.json"),
+                    },
+                },
             },
         },
         {
@@ -100,6 +120,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
         return SimpleNamespace(installed_verified=True)
 
     monkeypatch.setattr(lifecycle, "verify_installed_gui", verify)
+    monkeypatch.setattr(lifecycle, "verify_bound_provider", lambda path, binding: binding["verification"])
     monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
     spec = _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123)
 
@@ -114,6 +135,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
         "BACH_CATALOG_AI_ROOT", "BACH_CATALOG_SKILLS_REGISTRY", "BACH_CATALOG_GITHUBBOT_CONFIG",
         "BACH_CATALOG_SYNC_ROOT", "BACH_DATA_DIR", "BACH_RUNTIME_DIR", "ELLMOS_MODULES_ROOT",
         "ELLMOS_SKILLS_REPO", "REPOS_ROOT", "HOME", "USERPROFILE", "OneDrive",
+        "TEMP", "TMP", "TMPDIR",
     ):
         assert Path(spec["env"][key]).resolve().is_relative_to((workspace / "state").resolve())
     assert Path(spec["env"]["ELLMOS_SYSTEM_GUI_DIST"]).resolve().is_relative_to(workspace.resolve())
@@ -143,6 +165,171 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
         _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "0.0.0.0", 8123)
 
 
+def test_bach_state_paths_reject_workspace_symlink_escape(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    redirected = workspace / "state" / "data" / "bach.db"
+    real_resolve = Path.resolve
+
+    def resolve_with_redirect(path, *, strict=False):
+        if path == redirected:
+            return outside / "state" / "data" / "bach.db"
+        return real_resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_with_redirect)
+
+    with pytest.raises(LifecycleError, match="außerhalb des isolierten Workspace"):
+        _workspace_owned_path(workspace, redirected, "BACH database")
+
+
+def test_cold_plan_reports_bound_bach_as_planned_without_readiness(tmp_path):
+    workspace = tmp_path / "workspace"
+    repository = "file:///fixtures/bach.git"
+    commit = "c" * 40
+    components = [{
+        "ref": "module:bach",
+        "kind": "module",
+        "status": "unresolved",
+        "requirement": "required",
+        "detail": {
+            "catalog_id": "bach",
+            "source_type": "git-repository",
+            "repository": repository,
+            "provides": ["runtime.host"],
+            "entrypoints": {"service": "gui.server"},
+            "catalog_repository_matches_binding": True,
+            "binding": {
+                "catalog_id": "bach",
+                "repository": repository,
+                "commit": commit,
+                "placement_id": "bach",
+                "required_provides": ["runtime.host"],
+                "provider_manifest": "ellmos-module.v2.json",
+                "provider_verified": False,
+            },
+        },
+    }]
+    transaction = {
+        "components": components,
+        "composition": {"id": "fixture", "mode": "system-manifest", "schema": "ellmos.system.v1"},
+        "fetch": [{
+            "ref": "module:bach",
+            "action": "planned",
+            "detail": {
+                "pin_source": "component-binding",
+                "catalog_id": "bach",
+                "placement_id": "bach",
+                "sha": commit,
+                "repository": repository,
+                "dest": str(workspace / "modules" / "bach"),
+            },
+        }],
+    }
+
+    plan = lifecycle_plan(transaction, allow_planned_runtime=True, workspace=workspace)
+
+    assert plan["runtime"]["id"] == "bach"
+    assert plan["runtime"]["status"] == "planned"
+    assert plan["runtime"]["source_pin"] == {
+        "repository": repository,
+        "commit": commit,
+        "provider_manifest": "ellmos-module.v2.json",
+        "verified": False,
+    }
+    assert plan["readiness"]["runtime_host"] is False
+    assert plan["readiness"]["runtime_host_status"] == "planned"
+    assert plan["readiness"]["full_composition"] is False
+    assert "module:bach" in plan["readiness"]["required_components_missing"]
+    assert not (workspace / "modules" / "bach").exists()
+
+    transaction["fetch"][0]["detail"]["sha"] = "d" * 40
+    with pytest.raises(LifecycleError, match="stimmt nicht exakt"):
+        lifecycle_plan(transaction, allow_planned_runtime=True, workspace=workspace)
+
+
+def test_bach_becomes_resolved_only_after_exact_workspace_fetch(tmp_path):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+    git("init", "-q", cwd=origin)
+    (origin / "ellmos-module.v2.json").write_text(json.dumps({
+        "schema": "ellmos.module.v2",
+        "id": "bach",
+        "provides": ["runtime.host"],
+    }), encoding="utf-8")
+    git("add", "ellmos-module.v2.json", cwd=origin)
+    git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-q", "-m", "provider", cwd=origin)
+    pin = git("rev-parse", "HEAD", cwd=origin).stdout.strip()
+    (origin / "foreign-marker.txt").write_text("leave this workspace module alone\n", encoding="utf-8")
+    git("add", "foreign-marker.txt", cwd=origin)
+    git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-q", "-m", "later", cwd=origin)
+
+    repository = origin.as_uri()
+    catalog = tmp_path / "modules.json"
+    catalog.write_text(json.dumps({"modules": [{"id": "bach"}]}), encoding="utf-8")
+
+    def component():
+        return SimpleNamespace(
+            ref="module:bach",
+            kind="module",
+            status="unresolved",
+            requirement="required",
+            detail={
+                "catalog_id": "bach",
+                "source_type": "git-repository",
+                "repository": repository,
+                "provides": [],
+                "entrypoints": {"service": "gui.server"},
+                "binding": {
+                    "catalog_id": "bach",
+                    "repository": repository,
+                    "commit": pin,
+                    "placement_id": "bach",
+                    "required_provides": ["runtime.host"],
+                    "provider_manifest": "ellmos-module.v2.json",
+                    "provider_verified": False,
+                },
+            },
+        )
+
+    workspace = tmp_path / "workspace"
+    planned_component = component()
+    planned = plan_and_fetch([planned_component], catalog, workspace, apply=False)
+    assert planned[0].action == "planned"
+    assert planned_component.status == "unresolved"
+    assert not (workspace / "modules" / "bach").exists()
+
+    placed_component = component()
+    placed = plan_and_fetch([placed_component], catalog, workspace, apply=True)
+    assert placed[0].action == "fetched"
+    assert placed_component.status == "resolved"
+    assert placed_component.detail["binding"]["provider_verified"] is True
+    provider = select_runtime_provider([{
+        "ref": placed_component.ref,
+        "kind": placed_component.kind,
+        "status": placed_component.status,
+        "detail": placed_component.detail,
+    }])
+    assert provider.id == "bach"
+    assert provider.local_path == (workspace / "modules" / "bach").resolve()
+    assert git("rev-parse", "HEAD", cwd=provider.local_path).stdout.strip() == pin
+
+    foreign_workspace = tmp_path / "foreign-workspace"
+    foreign_dest = foreign_workspace / "modules" / "bach"
+    foreign_dest.parent.mkdir(parents=True)
+    git("clone", "-q", str(origin), str(foreign_dest), cwd=tmp_path)
+    foreign_component = component()
+    rejected = plan_and_fetch([foreign_component], catalog, foreign_workspace, apply=True)
+    assert rejected[0].action == "failed"
+    assert foreign_component.status == "unresolved"
+    assert (foreign_dest / "foreign-marker.txt").read_text(encoding="utf-8") == "leave this workspace module alone\n"
+
+
 def test_missing_bach_web_dependencies_fail_before_runtime_launch(tmp_path):
     with patch.object(lifecycle.subprocess, "run") as run:
         run.return_value.returncode = 1
@@ -161,6 +348,7 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
     workspace.mkdir()
     _provider, components, _gui_root = _components(workspace)
     monkeypatch.setattr(lifecycle, "verify_installed_gui", lambda *_: SimpleNamespace(installed_verified=True))
+    monkeypatch.setattr(lifecycle, "verify_bound_provider", lambda path, binding: binding["verification"])
     monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
     port_sock = socket.socket()
     port_sock.bind(("127.0.0.1", 0))

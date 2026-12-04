@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 from tools.install_binding import binding_for_runtime, new_install_binding
 from tools.module_binding import bound_module_dir
+from tools.fetch_place import FetchError, verify_bound_provider
 from tools.runtime_supervisor import _child_environment
 from tools.source_pins import DEFAULT_SOURCE_PINS
 from tools.gui_release import GuiReleaseError, verify_installed_gui
@@ -157,6 +158,24 @@ def select_runtime_provider(components: list[dict[str, Any]]) -> RuntimeProvider
         )
     component = candidates[0]
     detail = component["detail"]
+    if detail.get("catalog_id") == "bach":
+        binding = detail.get("binding")
+        proof = binding.get("verification") if isinstance(binding, dict) else None
+        if (
+            component.get("ref") != "module:bach"
+            or not isinstance(binding, dict)
+            or binding.get("catalog_id") != "bach"
+            or binding.get("placement_id") != "bach"
+            or binding.get("provider_manifest") != "ellmos-module.v2.json"
+            or "runtime.host" not in (binding.get("required_provides") or [])
+            or binding.get("provider_verified") is not True
+            or not isinstance(proof, dict)
+            or proof.get("provider_id") != "bach"
+            or proof.get("head") != binding.get("commit")
+            or "runtime.host" not in (proof.get("verified_provides") or [])
+            or proof.get("manifest") != str(Path(detail.get("local_path", "")) / "ellmos-module.v2.json")
+        ):
+            raise LifecycleError("BACH runtime.host benötigt einen verifizierten v2-Provider-Pin.")
     raw_path = detail.get("local_path")
     if not isinstance(raw_path, str) or not raw_path:
         raise LifecycleError(f"Runtime-Anbieter {component['ref']} hat keinen lokalen Quellpfad.")
@@ -173,11 +192,34 @@ def select_runtime_provider(components: list[dict[str, Any]]) -> RuntimeProvider
     )
 
 
-def lifecycle_plan(transaction_report: dict[str, Any]) -> dict[str, Any]:
+def lifecycle_plan(
+    transaction_report: dict[str, Any],
+    *,
+    allow_planned_runtime: bool = False,
+    workspace: Path | None = None,
+) -> dict[str, Any]:
     components = transaction_report.get("components")
     if not isinstance(components, list):
         raise LifecycleError("Transaktionsbericht enthält keine Komponentenauflösung.")
-    runtime = select_runtime_provider(components)
+    try:
+        provider = select_runtime_provider(components)
+        runtime = {**provider.as_dict(), "status": "resolved"}
+        runtime_ready = True
+    except LifecycleError:
+        resolved_runtime_components = [
+            item for item in components
+            if isinstance(item, dict)
+            and item.get("kind") == "module"
+            and item.get("status") == "resolved"
+            and isinstance(item.get("detail"), dict)
+            and "runtime.host" in (item["detail"].get("provides") or [])
+        ]
+        if not allow_planned_runtime or resolved_runtime_components:
+            raise
+        if workspace is None:
+            raise LifecycleError("Ein geplanter Runtime-Pfad benötigt den ausdrücklich angegebenen Workspace.")
+        runtime = _planned_bound_runtime(transaction_report, workspace)
+        runtime_ready = False
     required_missing = sorted(
         str(component.get("ref"))
         for component in components
@@ -193,13 +235,102 @@ def lifecycle_plan(transaction_report: dict[str, Any]) -> dict[str, Any]:
             "mode": composition.get("mode"),
             "schema": composition.get("schema"),
         },
-        "runtime": runtime.as_dict(),
+        "runtime": runtime,
         "readiness": {
-            "runtime_host": True,
+            "runtime_host": runtime_ready,
+            "runtime_host_status": "resolved" if runtime_ready else "planned",
             "required_components_missing": required_missing,
             "full_composition": not required_missing,
         },
         "transaction": transaction_report,
+    }
+
+
+def _planned_bound_runtime(transaction_report: dict[str, Any], workspace: Path) -> dict[str, Any]:
+    """Describe one exact BACH binding without presenting its pin as ready.
+
+    A source pin is only a declaration until Fetch/Place proves the repository,
+    commit, clean workspace destination, and provider manifest. The preview is
+    accepted only when the transaction's dry-run record agrees with the binding.
+    """
+    components = transaction_report.get("components")
+    if not isinstance(components, list):
+        raise LifecycleError("Die Komposition enthält keinen lokal aufgelösten Anbieter für runtime.host.")
+    workspace_root = Path(workspace).resolve(strict=False)
+    runtime_components = [
+        item for item in components
+        if isinstance(item, dict)
+        and item.get("kind") == "module"
+        and isinstance(item.get("detail"), dict)
+        and "runtime.host" in (item["detail"].get("provides") or [])
+    ]
+    if len(runtime_components) != 1:
+        raise LifecycleError("Für einen geplanten Laufzeit-Provider muss genau ein runtime.host deklariert sein.")
+    component = runtime_components[0]
+    detail = component["detail"]
+    binding = detail.get("binding")
+    entrypoints = detail.get("entrypoints")
+    if (
+        component.get("ref") != "module:bach"
+        or component.get("status") != "unresolved"
+        or detail.get("catalog_id") != "bach"
+        or not isinstance(binding, dict)
+        or binding.get("catalog_id") != "bach"
+        or binding.get("placement_id") != "bach"
+        or binding.get("provider_manifest") != "ellmos-module.v2.json"
+        or "runtime.host" not in (binding.get("required_provides") or [])
+        or detail.get("catalog_repository_matches_binding") is not True
+        or not isinstance(binding.get("repository"), str)
+        or not binding.get("repository")
+        or not isinstance(binding.get("commit"), str)
+        or len(binding["commit"]) != 40
+        or any(char not in "0123456789abcdef" for char in binding["commit"])
+        or detail.get("source_type") != "git-repository"
+        or not isinstance(entrypoints, dict)
+        or entrypoints.get("service") != "gui.server"
+    ):
+        raise LifecycleError("Der geplante BACH-Provider besitzt keine vollständige exakte Workspace-Bindung.")
+
+    fetches = transaction_report.get("fetch")
+    if not isinstance(fetches, list):
+        raise LifecycleError("Der geplante BACH-Provider hat keinen Fetch/Place-Nachweis.")
+    matches = [
+        item for item in fetches
+        if isinstance(item, dict) and item.get("ref") == component["ref"]
+    ]
+    if len(matches) != 1:
+        raise LifecycleError("Der geplante BACH-Provider hat keinen eindeutigen Fetch/Place-Eintrag.")
+    fetch = matches[0]
+    fetch_detail = fetch.get("detail") if isinstance(fetch.get("detail"), dict) else {}
+    expected_dest = (workspace_root / "modules" / "bach").resolve(strict=False)
+    try:
+        observed_dest = Path(fetch_detail.get("dest", "")).resolve(strict=False)
+    except (OSError, TypeError, ValueError):
+        observed_dest = None
+    if (
+        fetch.get("action") != "planned"
+        or fetch_detail.get("pin_source") != "component-binding"
+        or fetch_detail.get("catalog_id") != "bach"
+        or fetch_detail.get("placement_id") != "bach"
+        or fetch_detail.get("sha") != binding["commit"]
+        or fetch_detail.get("repository") != binding["repository"]
+        or observed_dest != expected_dest
+    ):
+        raise LifecycleError("Der BACH-Fetchplan stimmt nicht exakt mit dem Provider-Pin und Workspace-Ziel überein.")
+    return {
+        "id": "bach",
+        "ref": "module:bach",
+        "capability": "runtime.host",
+        "status": "planned",
+        "planned_path": str(expected_dest),
+        "entrypoints": dict(entrypoints),
+        "package": detail.get("package"),
+        "source_pin": {
+            "repository": binding["repository"],
+            "commit": binding["commit"],
+            "provider_manifest": binding["provider_manifest"],
+            "verified": False,
+        },
     }
 
 
@@ -216,7 +347,7 @@ def plan_from_paths(
     gui_source_commit: str | None = None,
     gui_archive_sha256: str | None = None,
 ) -> dict[str, Any]:
-    return lifecycle_plan(run_transaction(
+    transaction = run_transaction(
         bundles_root=bundles_root,
         system_manifest=system_manifest,
         modules_catalog=modules_catalog,
@@ -226,7 +357,8 @@ def plan_from_paths(
         source_pins=source_pins,
         apply=False,
         gui_archive=gui_archive, gui_source_commit=gui_source_commit, gui_archive_sha256=gui_archive_sha256,
-    ))
+    )
+    return lifecycle_plan(transaction, allow_planned_runtime=True, workspace=workspace)
 
 
 def _now() -> str:
@@ -513,6 +645,15 @@ def _bach_runtime_spec(
         raise LifecycleError("Der BACH-Laufzeitanbieter liegt nicht gebunden im Workspace.") from exc
     if bound_provider != provider.local_path:
         raise LifecycleError("Der BACH-Laufzeitpfad weicht vom gebundenen Modulpfad ab.")
+    binding = (provider_components[0].get("detail") or {}).get("binding")
+    if not isinstance(binding, dict):
+        raise LifecycleError("Der BACH-Laufzeitanbieter besitzt keine v2-Provider-Bindung.")
+    try:
+        proof = verify_bound_provider(bound_provider, binding)
+    except FetchError as exc:
+        raise LifecycleError("Der BACH-Provider-Pin ist lokal nicht mehr verifizierbar.") from exc
+    if proof != binding.get("verification") or binding.get("provider_verified") is not True:
+        raise LifecycleError("Der BACH-Provider stimmt nicht mit seinem gespeicherten Verifikationsbeleg überein.")
     system_root = bound_provider / "system"
     server_module = system_root / "gui" / "server.py"
     if not server_module.is_file():
@@ -572,15 +713,47 @@ def _bach_runtime_spec(
     if not verified_gui.installed_verified or not (gui_root / "dist").is_dir():
         raise LifecycleError("Die verifizierte gemeinsame GUI-Distribution fehlt.")
 
-    state_root = (workspace / "state").resolve(strict=False)
+    try:
+        workspace_root = workspace.resolve(strict=True)
+    except OSError as exc:
+        raise LifecycleError("BACH benötigt einen vorhandenen Workspace.") from exc
+    if not workspace_root.is_dir():
+        raise LifecycleError("BACH benötigt einen vorhandenen Workspace-Ordner.")
+    state_root = workspace_root / "state"
     home_root = state_root / "home"
     local_root = state_root / "local"
     data_root = state_root / "data"
     catalog_root = data_root / "catalog"
     runtime_root = state_root / "runtime"
+    temp_root = state_root / "tmp"
     modules_root = catalog_root / "modules"
     repos_root = catalog_root / "repos"
     skills_repo_root = catalog_root / "skills"
+    owned_paths = {
+        "state": state_root,
+        "profile": home_root,
+        "roaming profile": home_root / "AppData" / "Roaming",
+        "local profile": home_root / "AppData" / "Local",
+        "XDG config": home_root / ".config",
+        "XDG data": home_root / ".local" / "share",
+        "XDG cache": home_root / ".cache",
+        "local data": local_root,
+        "BACH data": data_root,
+        "BACH database": data_root / "bach.db",
+        "BACH backups": data_root / "backups",
+        "BACH slots": data_root / "slots_config.json",
+        "BACH catalog": catalog_root,
+        "module catalog": modules_root,
+        "skill catalog": skills_repo_root / "registry" / "components.json",
+        "GitHubbot catalog": catalog_root / "githubbot" / "config",
+        "sync catalog": catalog_root / "sync",
+        "repository catalog": repos_root,
+        "runtime data": runtime_root,
+        "temporary files": temp_root,
+        "OneDrive fallback sentinel": state_root / "onedrive-empty",
+    }
+    for label, path in owned_paths.items():
+        _workspace_owned_path(workspace_root, path, label)
     runtime_env = {
         # BACH has several legacy Path.home() consumers. Pin all user-state
         # roots into this composition so the adapter cannot fall back to the
@@ -595,6 +768,9 @@ def _bach_runtime_spec(
         "XDG_DATA_HOME": str(home_root / ".local" / "share"),
         "XDG_CACHE_HOME": str(home_root / ".cache"),
         "OneDrive": str(state_root / "onedrive-empty"),
+        "TEMP": str(temp_root),
+        "TMP": str(temp_root),
+        "TMPDIR": str(temp_root),
         "ELLMOS_MODULES_ROOT": str(modules_root),
         "ELLMOS_SKILLS_REPO": str(skills_repo_root),
         "REPOS_ROOT": str(repos_root),
@@ -623,9 +799,11 @@ def _bach_runtime_spec(
     for path in (
         home_root, local_root, data_root, data_root / "backups", catalog_root,
         catalog_root / "skills" / "registry", catalog_root / "githubbot", catalog_root / "sync",
-        runtime_root, modules_root, repos_root, state_root / "onedrive-empty",
+        runtime_root, modules_root, repos_root, temp_root, state_root / "onedrive-empty",
     ):
+        _workspace_owned_path(workspace_root, path, "BACH runtime directory")
         path.mkdir(parents=True, exist_ok=True)
+        _workspace_owned_path(workspace_root, path, "BACH runtime directory")
     base_url = f"http://127.0.0.1:{port}"
     return {
         "runtime_id": provider.id,
@@ -637,6 +815,20 @@ def _bach_runtime_spec(
         "runtime_url": base_url,
         "health_url": f"{base_url}/api/health",
     }
+
+
+def _workspace_owned_path(workspace_root: Path, path: Path, label: str) -> Path:
+    """Reject BACH state paths that escape or redirect away from its workspace."""
+    workspace_root = Path(workspace_root).resolve(strict=True)
+    path = Path(path)
+    resolved = path.resolve(strict=False)
+    try:
+        resolved.relative_to(workspace_root)
+    except ValueError as exc:
+        raise LifecycleError(f"Der BACH-Pfad für {label} liegt außerhalb des isolierten Workspace.") from exc
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
+        raise LifecycleError(f"Der BACH-Pfad für {label} enthält einen Link oder eine Umleitung.")
+    return resolved
 
 
 def _validate_bach_dependencies(python_executable: Path, workspace: Path, runtime_env: dict[str, str]) -> None:

@@ -321,6 +321,53 @@ def test_git_head_alone_or_wrong_pin_is_not_install_proof(tmp_path, monkeypatch)
     assert by["alpha"]["measured"]["evidence"] == "bound_install_receipt+module_pin_mismatch"
 
 
+def test_module_pin_measurement_ignores_git_repository_environment_redirects(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    ws = _workspace(tmp_path)
+    install_path = ws / "ocean.install.json"
+    install_bytes = install_path.read_bytes()
+    install = json.loads(install_bytes)
+    component = install["plan"]["transaction"]["components"][0]
+    binding = installation_binding(install, install_bytes, ws, hostname="TEST-HOST")
+
+    rogue = tmp_path / "rogue-repository"
+    rogue.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=rogue, check=True)
+    (rogue / "README.md").write_text("different pin\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=rogue, check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "rogue pin"], cwd=rogue, check=True)
+    rogue_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=rogue, capture_output=True,
+                                  text=True, check=True).stdout.strip()
+
+    monkeypatch.setenv("GIT_DIR", str(rogue / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(ws / "modules" / "alpha"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.worktree")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(ws / "modules" / "alpha"))
+    assert catalog_projection.module_state(
+        ws, "alpha", component, {"detail": {"sha": rogue_commit}}, binding,
+    ) == (None, "bound_install_receipt+module_pin_mismatch")
+
+
+def test_module_non_directory_placement_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    ws = _workspace(tmp_path)
+    install_bytes = (ws / "ocean.install.json").read_bytes()
+    install = json.loads(install_bytes)
+    component = dict(install["plan"]["transaction"]["components"][0])
+    component["detail"] = dict(component["detail"])
+    component["detail"]["binding"] = dict(component["detail"]["binding"])
+    component["detail"]["binding"]["placement_id"] = "file-module"
+    component["detail"]["catalog_id"] = "file-module"
+    target = ws / "modules" / "file-module"
+    target.write_text("not a directory", encoding="utf-8")
+    binding = installation_binding(install, install_bytes, ws, hostname="TEST-HOST")
+    assert catalog_projection.module_state(
+        ws, "file-module", component, {"detail": {"sha": "f" * 40}}, binding,
+    ) == (None, "bound_install_receipt+module_path_not_directory")
+
+
 def test_installation_proof_does_not_depend_on_runtime_liveness(tmp_path, monkeypatch):
     monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
     ws = _workspace(tmp_path)
@@ -424,7 +471,8 @@ def test_real_final_path_is_available_on_this_platform(tmp_path):
     assert not catalog_projection._inside(final, tmp_path / "other")
 
 
-def test_workspace_symlink_to_outside_is_not_followed(tmp_path):
+def test_workspace_symlink_to_outside_is_not_followed(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
     ws = _workspace(tmp_path)
     secret = tmp_path / "outside-modules"
     (secret / ".git").mkdir(parents=True)
@@ -443,7 +491,8 @@ def test_workspace_symlink_to_outside_is_not_followed(tmp_path):
          "detail": {"catalog_id": "delta"}})
     (ws / "ocean.install.json").write_text(json.dumps(state), encoding="utf-8")
     delta = next(i for i in observe(workspace=ws, kind="module")["items"] if i["id"] == "delta")
-    assert delta["measured"]["installed"] is not True
+    assert delta["measured"]["installed"] is None
+    assert delta["measured"]["evidence"] == "bound_install_receipt+module_path_unsafe"
 
 
 # --- route -----------------------------------------------------------------------------------------------------

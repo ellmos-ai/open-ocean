@@ -279,9 +279,30 @@ def module_state(
     """Measure only modules tied to the current host/generation and installer pin."""
     if install_binding is None:
         return None, "install_receipt_unbound"
-    directory = _child(workspace, "modules", module_id)
-    if directory is None or not directory.is_dir():
+    modules_dir = _child(workspace, "modules")
+    if modules_dir is None:
+        return None, "bound_install_receipt+module_path_unsafe"
+    try:
+        modules_stat = modules_dir.lstat()
+    except FileNotFoundError:
         return False, "bound_install_receipt+directory_absent"
+    except OSError:
+        return None, "bound_install_receipt+module_path_unreadable"
+    if _is_link(modules_dir) or not stat.S_ISDIR(modules_stat.st_mode):
+        return None, "bound_install_receipt+module_path_not_directory"
+    if not SAFE_SEGMENT.fullmatch(module_id) or module_id in {".", ".."}:
+        return None, "bound_install_receipt+module_path_unsafe"
+    directory = modules_dir / module_id
+    if _is_link(directory):
+        return None, "bound_install_receipt+module_path_unsafe"
+    try:
+        directory_stat = directory.lstat()
+    except FileNotFoundError:
+        return False, "bound_install_receipt+directory_absent"
+    except OSError:
+        return None, "bound_install_receipt+module_path_unreadable"
+    if not stat.S_ISDIR(directory_stat.st_mode):
+        return None, "bound_install_receipt+module_path_not_directory"
     if component.get("status") != "resolved":
         return None, "bound_install_receipt+component_unresolved"
     detail = _dict(component.get("detail"))
@@ -308,9 +329,17 @@ def module_state(
     git_dir = _child(workspace, "modules", module_id, ".git")
     if git_dir is None or not (git_dir.is_dir() or git_dir.is_file()):
         return None, "bound_install_receipt+module_identity_missing"
-    env = os.environ.copy()
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    # Git repository-selection/config overrides can make `git -C directory`
+    # report HEAD from an unrelated repository while its worktree path looks
+    # correct. Start with no inherited GIT_* variables and allow only these
+    # harmless, explicitly controlled read-only settings.
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update({
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    })
     try:
         root_result = subprocess.run(
             ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],

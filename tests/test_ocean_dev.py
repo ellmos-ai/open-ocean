@@ -54,9 +54,9 @@ class OceanDevIntegrationTests(unittest.TestCase):
         self.catalog_path.write_text(json.dumps({"modules": [{
             "id": "present-module", "source_of_truth": {"type": "local-directory", "repository": "r"},
             "resolved_source": "present-module", "visibility": "public",
-            "kind": "runtime", "package": "present-module",
-            "provides": ["runtime.host"], "requires": ["routing.default"],
-            "entrypoints": {"service": "present-module serve"},
+            "kind": "module", "package": "present-module",
+            "provides": ["module.present"], "requires": ["routing.default"],
+            "entrypoints": {"cli": "present-module inspect"},
             "boundaries": {"network": "local", "data": "user-local"},
         }]}), encoding="utf-8")
 
@@ -216,7 +216,7 @@ class OceanDevIntegrationTests(unittest.TestCase):
         }])
         self.assertFalse(self.workspace.exists())
 
-    def test_report_exposes_resolved_runtime_metadata_for_lifecycle_consumers(self):
+    def test_report_projects_metadata_for_an_ordinary_present_module(self):
         report_path = self.root / "report.json"
 
         code = main(self._common_args(apply=False) + ["--report", str(report_path)])
@@ -224,18 +224,39 @@ class OceanDevIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         report = json.loads(report_path.read_text(encoding="utf-8"))
         modules = {item["ref"]: item for item in report["components"] if item["kind"] == "module"}
-        runtime = modules["module:present-module"]
-        self.assertEqual(runtime["status"], "resolved")
-        self.assertEqual(runtime["detail"]["catalog_id"], "present-module")
-        self.assertEqual(runtime["detail"]["provides"], ["runtime.host"])
-        self.assertEqual(runtime["detail"]["requires"], ["routing.default"])
-        self.assertEqual(runtime["detail"]["entrypoints"], {"service": "present-module serve"})
-        self.assertEqual(runtime["detail"]["package"], "present-module")
-        self.assertEqual(runtime["detail"]["kind"], "runtime")
+        module = modules["module:present-module"]
+        self.assertEqual(module["status"], "resolved")
+        self.assertEqual(module["detail"]["catalog_id"], "present-module")
+        self.assertEqual(module["detail"]["provides"], ["module.present"])
+        self.assertEqual(module["detail"]["requires"], ["routing.default"])
+        self.assertEqual(module["detail"]["entrypoints"], {"cli": "present-module inspect"})
+        self.assertEqual(module["detail"]["package"], "present-module")
+        self.assertEqual(module["detail"]["kind"], "module")
         self.assertEqual(
-            runtime["detail"]["local_path"],
+            module["detail"]["local_path"],
             str((self.catalog_path.parent / "present-module").resolve(strict=False)),
         )
+
+    def test_unbound_runtime_host_is_rejected_without_activation(self):
+        catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+        catalog["modules"][0].update({
+            "kind": "runtime", "provides": ["runtime.host"],
+            "entrypoints": {"service": "present-module serve"},
+        })
+        self.catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+        output = []
+
+        code = main(self._common_args(apply=True), emitter=output.append)
+
+        self.assertEqual(code, 4)
+        report = json.loads(output[-1])
+        fetch = {outcome["ref"]: outcome for outcome in report["fetch"]}
+        self.assertEqual(fetch["module:present-module"]["action"], "runtime-provider-requires-binding")
+        self.assertEqual(report["preflight"]["state"], "blocked")
+        self.assertEqual(report["preflight"]["blocking_required_components"], [{
+            "ref": "module:present-module", "kind": "module", "reason": "runtime-provider-requires-binding",
+        }])
+        self.assertFalse(self.workspace.exists())
 
     def test_default_skills_dir_is_under_workspace_not_live_claude_skills(self):
         report_path = self.root / "report.json"

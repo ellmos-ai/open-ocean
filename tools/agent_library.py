@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -29,6 +29,8 @@ from tools.persona_routing import (
     PRIMARY_INTERFACE_INTEGRATED_ROLES,
     PROVIDER_SOCKET_PROFILES,
 )
+from tools.catalog_projection import _is_link as _catalog_is_link
+from tools.catalog_projection import _read_bytes as _catalog_read_bytes
 
 AGENT_LIBRARY_SCHEMA = "ellmos.agent-library.v1"
 FAMILIES = frozenset({"job", "automation_agent", "mini_agent"})
@@ -39,6 +41,10 @@ ALLOWED_SCHEMES = frozenset({"http", "https"})
 MODULE_MANIFEST = "ellmos-module.v2.json"
 MODULE_ROOTS_ENV = "OCEAN_MODULE_ROOTS"  # os.pathsep-getrennte Ordner, deren Unterordner Module sind
 EXPECTED_ROLES_PATH = Path(__file__).with_name("agent_library_expected_roles.json")
+ROLE_PROMPT_MAX_BYTES = 64 * 1024
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
 
 
 _INSTALLED_CACHE: dict[tuple, list[tuple[Path, str]]] = {}
@@ -133,6 +139,49 @@ def discover_module_manifests(
     return manifests
 
 
+def _role_prompt_text(manifest_path: Path, prompt: Any) -> str | None:
+    """Resolve one relative module-role prompt without reading outside its manifest directory."""
+    if not isinstance(prompt, str) or not prompt or len(prompt) > 1024 or "\x00" in prompt or "\\" in prompt:
+        return None
+    try:
+        prompt.encode("utf-8", errors="strict")
+        windows_path = PureWindowsPath(prompt)
+    except (UnicodeError, ValueError):
+        return None
+    if windows_path.is_absolute() or windows_path.drive or ":" in prompt:
+        return None
+    parts = prompt.split("/")
+    if any(not part or part in {".", ".."} for part in parts):
+        return None
+    if Path(parts[-1]).suffix.lower() not in {".md", ".txt"}:
+        return None
+    for part in parts:
+        if (
+            len(part.encode("utf-8")) > 255
+            or part[-1] in {".", " "}
+            or any(ord(char) < 32 or char in '<>:"|?*' for char in part)
+            or part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+        ):
+            return None
+
+    try:
+        module_root = manifest_path.parent.resolve(strict=True)
+        if not module_root.is_dir() or _catalog_is_link(manifest_path.parent) or _catalog_is_link(manifest_path):
+            return None
+        candidate = module_root
+        for part in parts:
+            candidate = candidate / part
+            if _catalog_is_link(candidate):
+                return None
+        raw, _ = _catalog_read_bytes(candidate, module_root, limit=ROLE_PROMPT_MAX_BYTES)
+        if b"\x00" in raw:
+            return None
+        text = raw.decode("utf-8", errors="strict")
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def discover_module_role_templates(
     repos_root: str | Path | None = None,
     *,
@@ -168,6 +217,7 @@ def discover_module_role_templates(
                     "found_via": entry["found_via"],
                     "manifest_path": entry["rel_path"],
                     "prompt": role.get("prompt"),
+                    "prompt_text": _role_prompt_text(entry["path"], role.get("prompt")),
                     "request": role.get("request"),
                     "providers": list(role.get("providers") or ("claude", "codex", "agy", "kimi")),
                     "socket_id": "domain_specialist",

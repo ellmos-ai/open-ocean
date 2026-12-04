@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from importlib import metadata
 from pathlib import Path
+import pytest
 
 from tools.agent_library import (
     MODULE_ROOTS_ENV,
@@ -48,6 +50,107 @@ def test_discovery_finds_modules_outside_sibling_folder(tmp_path: Path, monkeypa
     assert one["manifest_path"] == "ticket-master/ellmos-module.v2.json"  # relativ zur Wurzel, kein Benutzerpfad
     assert manifest.is_file()
     assert one["source"] == "module_manifest_role"  # GUI-Vertrag (bibliothek.astro) bleibt unberührt
+
+
+def test_module_role_keeps_prompt_reference_and_adds_normalized_prompt_text(tmp_path: Path) -> None:
+    root = tmp_path / "modules"
+    manifest = _write_manifest(root / "ticket-master", "ticket-master", ["ticket-master"])
+    prompt = manifest.parent / "p" / "ticket-master.md"
+    prompt.parent.mkdir()
+    prompt.write_bytes("Zeile eins\r\nZeile zwei\rZeile drei ä".encode("utf-8"))
+
+    role = discover_module_role_templates(root)[0]
+
+    assert role["prompt"] == "p/ticket-master.md"
+    assert role["prompt_text"] == "Zeile eins\nZeile zwei\nZeile drei ä"
+
+
+def test_module_role_prompt_text_accepts_ticket_master_size(tmp_path: Path) -> None:
+    root = tmp_path / "modules"
+    manifest = _write_manifest(root / "ticket-master", "ticket-master", ["ticket-master"])
+    prompt = manifest.parent / "p" / "ticket-master.md"
+    prompt.parent.mkdir()
+    prompt.write_bytes(b"x" * 60_658)
+
+    role = discover_module_role_templates(root)[0]
+
+    assert role["prompt"] == "p/ticket-master.md"
+    assert len(role["prompt_text"]) == 60_658
+
+
+@pytest.mark.parametrize("reference", [
+    "../outside.md", "C:/outside.md", "//server/share.md", "\\\\server\\share.md",
+    "p/secret.md:stream", "p/prompt.py", "missing.md", "p/bad\x00name.md",
+])
+def test_module_role_prompt_text_is_empty_for_invalid_or_missing_reference(tmp_path: Path, reference: str) -> None:
+    root = tmp_path / "modules"
+    module = root / "example"
+    module.mkdir(parents=True)
+    manifest = module / "ellmos-module.v2.json"
+    manifest.write_text(json.dumps({
+        "id": "example", "roles": [{"id": "reviewer", "prompt": reference}],
+    }), encoding="utf-8")
+    outside = root / "outside.md"
+    outside.write_text("must not be loaded", encoding="utf-8")
+
+    role = discover_module_role_templates(root)[0]
+
+    assert role["prompt"] == reference
+    assert role["prompt_text"] is None
+
+
+def test_module_role_prompt_text_rejects_symlink_escape(tmp_path: Path) -> None:
+    root = tmp_path / "modules"
+    module = root / "example"
+    module.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "prompt.md").write_text("must not be loaded", encoding="utf-8")
+    link = module / "linked-prompts"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        junction = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True,
+        ) if os.name == "nt" else None
+        if junction is None or junction.returncode != 0:
+            pytest.skip(f"Host cannot create a symlink/junction fixture: {type(exc).__name__}")
+    manifest = module / "ellmos-module.v2.json"
+    manifest.write_text(json.dumps({
+        "id": "example", "roles": [{"id": "reviewer", "prompt": "linked-prompts/prompt.md"}],
+    }), encoding="utf-8")
+
+    role = discover_module_role_templates(root)[0]
+
+    assert role["prompt"] == "linked-prompts/prompt.md"
+    assert role["prompt_text"] is None
+
+
+@pytest.mark.parametrize("contents", [b"\xff", b"contains\x00nul"])
+def test_module_role_prompt_text_rejects_non_utf8_or_nul_content(tmp_path: Path, contents: bytes) -> None:
+    root = tmp_path / "modules"
+    manifest = _write_manifest(root / "example", "example", ["reviewer"])
+    prompt = manifest.parent / "p" / "reviewer.md"
+    prompt.parent.mkdir()
+    prompt.write_bytes(contents)
+
+    role = discover_module_role_templates(root)[0]
+
+    assert role["prompt"] == "p/reviewer.md"
+    assert role["prompt_text"] is None
+
+
+def test_module_role_prompt_text_rejects_oversized_file(tmp_path: Path) -> None:
+    root = tmp_path / "modules"
+    manifest = _write_manifest(root / "example", "example", ["reviewer"])
+    prompt = manifest.parent / "p" / "reviewer.md"
+    prompt.parent.mkdir()
+    prompt.write_bytes(b"x" * (64 * 1024 + 1))
+
+    role = discover_module_role_templates(root)[0]
+
+    assert role["prompt"] == "p/reviewer.md"
+    assert role["prompt_text"] is None
 
 
 def test_discovery_reads_module_roots_from_environment(tmp_path: Path, monkeypatch) -> None:

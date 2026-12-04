@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -32,10 +34,167 @@ INPUT_FILES = (
     "system.json",
 )
 HEALTH_TIMEOUT = 120.0
+ERROR_INSUFFICIENT_BUFFER = 122
+APPMODEL_ERROR_NO_PACKAGE = 15700
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 class DesktopRuntimeError(RuntimeError):
     """An installed desktop runtime could not be safely started or stopped."""
+
+
+def _read_current_package_path(get_package_path: Callable[..., int]) -> Path | None:
+    """Read the OS package identity for this process; never infer it from a path."""
+    length = ctypes.c_uint32(0)
+    status = int(get_package_path(ctypes.byref(length), None))
+    if status == APPMODEL_ERROR_NO_PACKAGE:
+        return None
+    if status != ERROR_INSUFFICIENT_BUFFER or length.value < 2:
+        raise DesktopRuntimeError("Der Windows-App-Paketpfad konnte nicht sicher gelesen werden.")
+    value = ctypes.create_unicode_buffer(length.value)
+    status = int(get_package_path(ctypes.byref(length), value))
+    if status != 0 or not value.value:
+        raise DesktopRuntimeError("Der Windows-App-Paketpfad konnte nicht sicher gelesen werden.")
+    return Path(value.value)
+
+
+def _current_package_root() -> Path | None:
+    """Return the package root only when Windows identifies this process as packaged."""
+    if os.name != "nt":
+        return None
+    try:
+        get_package_path = ctypes.WinDLL("kernel32", use_last_error=True).GetCurrentPackagePath
+        get_package_path.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_wchar_p]
+        get_package_path.restype = ctypes.c_long
+    except (AttributeError, OSError) as exc:
+        raise DesktopRuntimeError("Die Windows-App-Paketidentität konnte nicht geprüft werden.") from exc
+    return _read_current_package_path(get_package_path)
+
+
+def _desktop_package_identity(index: dict[str, Any], package_root: Path | None) -> dict[str, str]:
+    identity = index if package_root is None else {
+        "resource_index": index,
+        "msix_package_root": str(package_root.resolve(strict=True)),
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {"schema": "ellmos.ocean-desktop-package.v1", "fingerprint": fingerprint}
+
+
+def _is_reparse_point(path: Path) -> bool:
+    metadata = path.lstat()
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _package_child(package_root: Path, relative_path: str) -> Path:
+    """Resolve one MSIX child and reject redirects in every component."""
+    root = Path(package_root)
+    relative = Path(relative_path)
+    if not root.is_absolute() or relative.is_absolute() or ".." in relative.parts:
+        raise DesktopRuntimeError("Der MSIX-Paketpfad enthält eine ungültige relative Ressource.")
+    try:
+        cursor = root
+        components = [cursor]
+        for part in relative.parts:
+            cursor = cursor / part
+            components.append(cursor)
+        for component in components:
+            if _is_reparse_point(component):
+                raise DesktopRuntimeError("Eine MSIX-Paketressource ist umgeleitet.")
+        target = (root / relative).resolve(strict=True)
+        resolved_root = root.resolve(strict=True)
+    except OSError as exc:
+        raise DesktopRuntimeError("Eine MSIX-Paketressource fehlt oder ist nicht lesbar.") from exc
+    try:
+        target.relative_to(resolved_root)
+    except ValueError as exc:
+        raise DesktopRuntimeError("Eine MSIX-Paketressource liegt außerhalb des Pakets.") from exc
+    return target
+
+
+def _assert_package_tree_has_no_reparse_points(root: Path) -> None:
+    """Reject links and reparse points anywhere in a Git repository shipped in MSIX."""
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    metadata = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(metadata.st_mode) or getattr(
+                        metadata, "st_file_attributes", 0
+                    ) & FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise DesktopRuntimeError("Ein MSIX-Git-Repository enthält eine Umleitung.")
+                    if stat.S_ISDIR(metadata.st_mode):
+                        pending.append(Path(entry.path))
+        except OSError as exc:
+            raise DesktopRuntimeError("Ein MSIX-Git-Repository ist nicht vollständig lesbar.") from exc
+
+
+def _msix_git_repositories(
+    resources: Path, package_root: Path | None, relative_repositories: list[str],
+) -> list[Path]:
+    """Validate the precise MSIX resource root and return only package-owned Git roots."""
+    if package_root is None:
+        return []
+    package_root = Path(package_root)
+    resources = Path(resources)
+    expected_resources = _package_child(package_root, "ocean-runtime")
+    try:
+        relative_resources = resources.absolute().relative_to(package_root.absolute())
+        actual_resources = _package_child(package_root, str(relative_resources))
+        if not resources.is_dir() or not os.path.samefile(expected_resources, actual_resources):
+            raise DesktopRuntimeError("Der MSIX-Paketpfad stimmt nicht mit Ocean-Ressourcen überein.")
+    except ValueError as exc:
+        raise DesktopRuntimeError("Der MSIX-Paketpfad liegt außerhalb des erwarteten Pakets.") from exc
+    except OSError as exc:
+        raise DesktopRuntimeError("Der MSIX-Paketpfad konnte nicht sicher verglichen werden.") from exc
+
+    repositories = []
+    for relative in relative_repositories:
+        if not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
+            raise DesktopRuntimeError("Der MSIX-Paketindex enthält einen ungültigen Git-Pfad.")
+        repo = _package_child(package_root, f"ocean-runtime/{relative}")
+        git_dir = _package_child(package_root, f"ocean-runtime/{relative}/.git")
+        if not repo.is_dir() or not git_dir.is_dir():
+            raise DesktopRuntimeError("Ein MSIX-Git-Repository fehlt oder ist unvollständig.")
+        _assert_package_tree_has_no_reparse_points(repo)
+        if git_dir.resolve(strict=True) != git_dir:
+            raise DesktopRuntimeError("Das Git-Verzeichnis im MSIX-Paket ist umgeleitet.")
+        objects = git_dir / "objects"
+        pack_dir = objects / "pack"
+        for redirected_store in (objects / "info" / "alternates", objects / "info" / "http-alternates"):
+            if redirected_store.exists():
+                raise DesktopRuntimeError("Ein MSIX-Git-Repository verwendet einen externen Objektspeicher.")
+        if pack_dir.exists() and any(pack_dir.glob("*.promisor")):
+            raise DesktopRuntimeError("Ein MSIX-Git-Repository verwendet unvollständige Promisor-Objekte.")
+        repositories.append(repo)
+    if len({str(repo).casefold() for repo in repositories}) != len(repositories):
+        raise DesktopRuntimeError("Der MSIX-Paketindex enthält doppelte Git-Repositorypfade.")
+    return repositories
+
+
+def _reset_package_gitconfig(
+    *, git: Path, resources: Path, state: Path, package_root: Path | None,
+    relative_repositories: list[str],
+) -> tuple[Path, list[Path]]:
+    """Rebuild the private config and allowlist exact repositories only for this MSIX process."""
+    config = state / "package.gitconfig"
+    if config.resolve(strict=False) != config or config.is_symlink():
+        raise DesktopRuntimeError("Der Ocean-Paket-Gitpfad darf nicht umgeleitet sein.")
+    repositories = _msix_git_repositories(resources, package_root, relative_repositories)
+    config.write_text("", encoding="utf-8")
+    for repo in repositories:
+        _git(git, state, "config", "--file", str(config), "--add", "safe.directory", str(repo))
+    if repositories:
+        recorded = _git(git, state, "config", "--file", str(config), "--get-all", "safe.directory").splitlines()
+        expected = [str(repo) for repo in repositories]
+        if recorded != expected:
+            raise DesktopRuntimeError("Die MSIX-Git-Allowlist stimmt nicht mit den geprüften Repositories überein.")
+    return config, repositories
 
 
 def _sha256(path: Path) -> str:
@@ -118,11 +277,6 @@ def _prepare_package(resources: Path, state: Path, git: Path) -> dict:
     ocean_repo = _package_path(resources, "ocean")
     recipe = _package_path(composition, "recipe")
     bach = _package_path(composition, "bach")
-    if any(_git(git, repo, "rev-parse", "HEAD") != index.get(name)
-           for repo, name in ((ocean_repo, "ocean_commit"), (recipe, "recipe_commit"),
-                              (bach, "bach_commit"))):
-        raise DesktopRuntimeError("Eine Ocean-Paketquelle weicht vom Ressourcenindex ab.")
-
     catalog = _read_json(composition / "modules.template.json")
     bindings = _read_json(composition / "bindings.template.json")
     entries = catalog.get("modules")
@@ -143,34 +297,54 @@ def _prepare_package(resources: Path, state: Path, git: Path) -> dict:
     bindings.pop("content_hash", None)
     canonical = json.dumps(bindings, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     bindings["content_hash"] = hashlib.sha256(canonical).hexdigest()
-    package_identity = {
-        "schema": "ellmos.ocean-desktop-package.v1",
-        "fingerprint": hashlib.sha256(
-            json.dumps(index, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest(),
-    }
+    package_root = _current_package_root()
+    package_identity = _desktop_package_identity(index, package_root)
 
-    local_gitconfig = state / "package.gitconfig"
-    if local_gitconfig.resolve(strict=False) != local_gitconfig:
-        raise DesktopRuntimeError("Der Ocean-Paket-Gitpfad darf nicht umgeleitet sein.")
-    local_gitconfig.write_text("", encoding="utf-8")
     mirrors = index.get("public_module_pins")
     if not isinstance(mirrors, dict) or not mirrors:
         raise DesktopRuntimeError("Der Ressourcenindex enthält keine lokalen Modulquellen.")
+    mirror_entries = []
     for module_id, sha in mirrors.items():
-        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", module_id):
+        if not isinstance(module_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", module_id):
             raise DesktopRuntimeError("Ungültige Modulkennung im Paketindex.")
-        mirror = _package_path(composition, f"module-mirrors/{module_id}")
-        row = rows[module_id]
-        if _git(git, mirror, "rev-parse", "HEAD") != sha or row.get("commit_sha") != sha:
+        if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+            raise DesktopRuntimeError(f"Ungültiger Commit-Pin im Paketindex: {module_id}.")
+        row = rows.get(module_id)
+        if not isinstance(row, dict) or row.get("commit_sha") != sha:
             raise DesktopRuntimeError(f"Modulquelle und Paketindex weichen ab: {module_id}.")
-        remote = row["source_of_truth"]["repository"]
-        origin = urlsplit(remote)
+        mirror = _package_path(composition, f"module-mirrors/{module_id}")
+        source = row.get("source_of_truth")
+        remote = source.get("repository") if isinstance(source, dict) else None
+        origin = urlsplit(remote) if isinstance(remote, str) else None
         if (
-            origin.scheme != "https" or origin.netloc != "github.com" or origin.query or origin.fragment
+            origin is None or origin.scheme != "https" or origin.netloc != "github.com"
+            or origin.query or origin.fragment
             or not re.fullmatch(r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", origin.path)
         ):
             raise DesktopRuntimeError(f"Ungültige öffentliche Modulquelle: {module_id}.")
+        mirror_entries.append((module_id, sha, mirror, remote))
+
+    source_entries = [
+        (ocean_repo, index.get("ocean_commit")),
+        (recipe, index.get("recipe_commit")),
+        (bach, index.get("bach_commit")),
+        *((mirror, sha) for _, sha, mirror, _ in mirror_entries),
+    ]
+    if any(not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha)
+           for _, sha in source_entries):
+        raise DesktopRuntimeError("Der Ressourcenindex enthält einen ungültigen Quell-Pin.")
+    relative_repositories = [
+        "ocean", "composition/recipe", "composition/bach",
+        *(f"composition/module-mirrors/{module_id}" for module_id, _, _, _ in mirror_entries),
+    ]
+    local_gitconfig, _ = _reset_package_gitconfig(
+        git=git, resources=resources, state=state, package_root=package_root,
+        relative_repositories=relative_repositories,
+    )
+    if any(_git(git, repo, "rev-parse", "HEAD") != sha for repo, sha in source_entries):
+        raise DesktopRuntimeError("Eine Ocean-Paketquelle weicht vom Ressourcenindex ab.")
+
+    for _, _, mirror, remote in mirror_entries:
         _git(git, state, "config", "--file", str(local_gitconfig), "--add",
              f"url.{mirror.as_uri()}.insteadOf", remote)
 

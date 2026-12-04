@@ -1,5 +1,6 @@
 """Ownership checks for the packaged desktop backend bridge."""
 import contextlib
+import ctypes
 import json
 import hashlib
 import shutil
@@ -107,6 +108,183 @@ def test_packaged_detached_git_sources_survive_file_only_copy(tmp_path):
     alternates.write_text((source / ".git" / "objects").as_posix() + "\n", encoding="utf-8")
     with pytest.raises(desktop_backend.DesktopRuntimeError, match="unabhängigen Git-Objektspeicher"):
         _keep_git_repository_after_packaging(git, installed, commit)
+
+
+def test_current_package_path_handles_no_package_and_buffer_query():
+    calls = []
+
+    def no_package(length, buffer):
+        calls.append(buffer)
+        return desktop_backend.APPMODEL_ERROR_NO_PACKAGE
+
+    assert desktop_backend._read_current_package_path(no_package) is None
+    assert calls == [None]
+
+    package_root = r"C:\Program Files\WindowsApps\Ocean_0.2.42_x64__example"
+
+    def packaged(length, buffer):
+        length_value = ctypes.cast(length, ctypes.POINTER(ctypes.c_uint32)).contents
+        if buffer is None:
+            length_value.value = len(package_root) + 1
+            return desktop_backend.ERROR_INSUFFICIENT_BUFFER
+        for index, character in enumerate(package_root + "\0"):
+            buffer[index] = character
+        return 0
+
+    assert desktop_backend._read_current_package_path(packaged) == Path(package_root)
+
+
+def test_msix_repository_allowlist_is_package_bound_and_path_exact(tmp_path):
+    package_root = tmp_path / "msix"
+    resources = package_root / "ocean-runtime"
+    repository = resources / "composition" / "bach"
+    (repository / ".git").mkdir(parents=True)
+    actual = desktop_backend._msix_git_repositories(
+        resources, package_root, ["composition/bach"],
+    )
+    assert actual == [repository.resolve()]
+
+    other_resources = package_root / "other-resources"
+    other_resources.mkdir(parents=True)
+    with pytest.raises(desktop_backend.DesktopRuntimeError, match="stimmt nicht"):
+        desktop_backend._msix_git_repositories(
+            other_resources, package_root, ["composition/bach"],
+        )
+
+    with pytest.raises(desktop_backend.DesktopRuntimeError, match="ungültige relative Ressource"):
+        desktop_backend._package_child(package_root, "../outside")
+
+
+def test_msix_repository_allowlist_rejects_reparse_points(tmp_path, monkeypatch):
+    package_root = tmp_path / "msix"
+    resources = package_root / "ocean-runtime"
+    repository = resources / "ocean"
+    (repository / ".git" / "objects" / "info").mkdir(parents=True)
+    original = desktop_backend._is_reparse_point
+    monkeypatch.setattr(
+        desktop_backend, "_is_reparse_point",
+        lambda path: Path(path) == repository or original(path),
+    )
+
+    with pytest.raises(desktop_backend.DesktopRuntimeError, match="umgeleitet|Umleitung"):
+        desktop_backend._msix_git_repositories(resources, package_root, ["ocean"])
+
+
+def test_msix_repository_allowlist_rejects_external_objects(tmp_path):
+    package_root = tmp_path / "msix"
+    resources = package_root / "ocean-runtime"
+    repository = resources / "ocean"
+    (repository / ".git" / "objects" / "info").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alternates = repository / ".git" / "objects" / "info" / "alternates"
+    alternates.write_text(str(outside) + "\n", encoding="utf-8")
+    with pytest.raises(desktop_backend.DesktopRuntimeError, match="externen Objektspeicher"):
+        desktop_backend._msix_git_repositories(resources, package_root, ["ocean"])
+
+
+def test_unpacked_process_clears_safe_directories(tmp_path):
+    git = Path(shutil.which("git") or "git")
+    state = tmp_path / "profile"
+    state.mkdir()
+    config = state / "package.gitconfig"
+    config.write_text('[safe]\n\tdirectory = "*"\n', encoding="utf-8")
+    config, repositories = desktop_backend._reset_package_gitconfig(
+        git=git, resources=tmp_path / "unused", state=state, package_root=None,
+        relative_repositories=["ocean", "composition/recipe"],
+    )
+    assert repositories == []
+    assert config.read_text(encoding="utf-8") == ""
+
+
+def _init_test_git_repo(git: Path, repository: Path) -> str:
+    repository.mkdir(parents=True)
+    subprocess.run([str(git), "-C", str(repository), "init", "--quiet", "-b", "main"], check=True)
+    subprocess.run(
+        [str(git), "-C", str(repository), "-c", "user.name=Ocean Test",
+         "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+         "commit", "--allow-empty", "--quiet", "-m", "seed"],
+        check=True,
+    )
+    return subprocess.run(
+        [str(git), "-C", str(repository), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_msix_safe_directory_allows_only_verified_package_git_and_keeps_file_mirrors(tmp_path, monkeypatch):
+    git_path = shutil.which("git")
+    if git_path is None:
+        pytest.skip("Git is required for the packaged ownership regression")
+    git = Path(git_path)
+    package_root = tmp_path / "package"
+    resources = package_root / "ocean-runtime"
+    repository = resources / "composition" / "module-mirrors" / "bach"
+    commit = _init_test_git_repo(git, repository)
+    unlisted = tmp_path / "unlisted"
+    _init_test_git_repo(git, unlisted)
+    state = tmp_path / "profile"
+    state.mkdir()
+
+    for name in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(state / "package.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("HOME", str(state / "home"))
+
+    before = subprocess.run(
+        [str(git), "-C", str(repository), "rev-parse", "HEAD"],
+        check=False, capture_output=True, text=True,
+    )
+    if before.returncode == 0:
+        pytest.skip("Dieses Git-Build unterstützt GIT_TEST_ASSUME_DIFFERENT_OWNER nicht")
+    assert before.returncode == 128
+    assert "dubious ownership" in before.stderr.lower()
+
+    monkeypatch.setattr(desktop_backend, "_current_package_root", lambda: package_root)
+    config, repositories = desktop_backend._reset_package_gitconfig(
+        git=git, resources=resources, state=state, package_root=package_root,
+        relative_repositories=["composition/module-mirrors/bach"],
+    )
+    assert repositories == [repository.resolve()]
+    assert desktop_backend._git(git, repository, "rev-parse", "HEAD") == commit
+    with pytest.raises(desktop_backend.DesktopRuntimeError, match="rev-parse"):
+        desktop_backend._git(git, unlisted, "rev-parse", "HEAD")
+    safe_directories = subprocess.run(
+        [str(git), "config", "--file", str(config), "--get-all", "safe.directory"],
+        check=True, capture_output=True, text=True,
+    ).stdout.splitlines()
+    assert safe_directories == [str(repository.resolve())]
+
+    remote_url = "https://github.com/ellmos-ai/ocean-a15-fixture"
+    subprocess.run(
+        [str(git), "config", "--file", str(config), "--add",
+         f"url.{repository.as_uri()}.insteadOf", remote_url],
+        check=True,
+    )
+    mirror_read = subprocess.run(
+        [str(git), "ls-remote", remote_url, "HEAD"],
+        check=False, capture_output=True, text=True,
+    )
+    assert mirror_read.returncode == 0, mirror_read.stderr
+    assert commit in mirror_read.stdout
+
+
+def test_package_identity_binds_msix_root_without_changing_unpacked_identity(tmp_path):
+    index = {"schema": "ellmos.ocean-desktop-resources.v1", "ocean_commit": "a" * 40}
+    expected_unpacked = hashlib.sha256(
+        json.dumps(index, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert desktop_backend._desktop_package_identity(index, None)["fingerprint"] == expected_unpacked
+    first_root = tmp_path / "msix-v1"
+    second_root = tmp_path / "msix-v2"
+    first_root.mkdir()
+    second_root.mkdir()
+    first = desktop_backend._desktop_package_identity(index, first_root)
+    second = desktop_backend._desktop_package_identity(index, second_root)
+    assert first["fingerprint"] != second["fingerprint"]
 
 
 def _write_update_fixture(workspace: Path, candidate_workspace: Path, profile: Path,

@@ -18,6 +18,10 @@ def _bach_test_app():
             return JSONResponse({"detail": "device token required"}, status_code=401)
         return await call_next(request)
 
+    @app.get("/api/system/workers")
+    async def workers():
+        return {"schema": "bach.workers.status.v1", "availability": "available", "workers": []}
+
     @app.get("/api/system/core-agents")
     async def slots():
         return {"agents": [{"id": "fixture-slot"}], "runtime_verified": False}
@@ -85,6 +89,9 @@ def test_only_fixed_task_lease_action_is_exposed():
 def test_common_gui_routes_bind_to_injected_provider():
     client = _ocean_client(BachNativeProvider(_bach_test_app()))
     headers = {"X-BACH-Device-Token": "native-device"}
+    assert client.get("/api/system/workers").status_code == 401
+    workers = client.get("/api/system/workers", headers=headers)
+    assert workers.status_code == 200 and workers.json()["schema"] == "bach.workers.status.v1"
     assert client.get("/api/system/core-agents", headers=headers).status_code == 200
     assert client.get("/api/system/core-agents/timeline", headers=headers).json()["schema"] == "bach.agent-timeline.v1"
     task_list = client.get("/api/tasks?limit=1", headers=headers)

@@ -939,6 +939,21 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
                                  "runtime_verified": False}, status_code=503,
                                 headers={"Cache-Control": "no-store"})
 
+    async def system_workers_route(request: Request):
+        provider = bridge.providers["native_agents"]
+        if provider is None:
+            return JSONResponse({"available": False, "reason": "native_provider_not_configured",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        try:
+            response = await provider.workers(request)
+            return JSONResponse(response.body, status_code=response.status_code,
+                                headers={"Cache-Control": "no-store"})
+        except BridgeUnavailable:
+            return JSONResponse({"available": False, "reason": "native_provider_unavailable",
+                                 "runtime_verified": False}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+
     async def system_timeline_route(request: Request):
         provider = bridge.providers["native_agents"]
         if provider is None:
@@ -998,6 +1013,7 @@ def mount_gui_bridge(app: Any, bridge: GuiBridge, require_auth: Callable, requir
                                  "runtime_verified": False}, status_code=503,
                                 headers={"Cache-Control": "no-store"})
 
+    add_guarded_async("/api/system/workers", {"GET"}, system_workers_route)
     add_guarded_async("/api/system/core-agents", {"GET"}, system_agents_route)
     add_guarded_async("/api/system/core-agents/timeline", {"GET"}, system_timeline_route)
     add_guarded_async("/api/system/core-agents/{slot_id}/toggle", {"POST"}, system_agent_toggle_route)

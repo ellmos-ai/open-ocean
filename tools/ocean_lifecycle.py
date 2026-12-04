@@ -826,11 +826,21 @@ def _bach_runtime_spec(
         data_root=data_root,
         runtime_env=runtime_env,
     )
+    service = ["-m", "gui.server"]
+    if sys.flags.isolated:
+        # Embedded CPython ignores PYTHONPATH. Pass the already verified BACH
+        # system directory explicitly while keeping the same module entry point.
+        service = [
+            "-c",
+            'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); '
+            'runpy.run_module("gui.server", run_name="__main__", alter_sys=True)',
+            str(system_root),
+        ]
     base_url = f"http://127.0.0.1:{port}"
     return {
         "runtime_id": provider.id,
         "inherit_env": False,
-        "command": [str(python_executable), "-m", "gui.server", "--host", host, "--port", str(port)],
+        "command": [str(python_executable), *service, "--host", host, "--port", str(port)],
         "cwd": str(workspace.resolve(strict=False)),
         "env": runtime_env,
         "bind": {"host": host, "port": port},
@@ -882,8 +892,10 @@ socket.socket.connect_ex = _deny_network
 socket.create_connection = _deny_network
 from pathlib import Path
 import sqlite3
+import sys
+system = Path(sys.argv[1])
+sys.path.insert(0, str(system))
 from core.app import App
-system = Path(__import__("os").environ["PYTHONPATH"])
 app = App(base_path=system)
 db = app.db
 with db.connect() as conn:
@@ -907,7 +919,7 @@ with sqlite3.connect(uri, uri=True) as conn:
 """
         try:
             proc = subprocess.run(
-                [str(python_executable), "-c", bootstrap_code],
+                [str(python_executable), "-c", bootstrap_code, str(system_root)],
                 cwd=workspace_root,
                 env=_child_environment({"inherit_env": False, "env": bootstrap_env}),
                 capture_output=True,

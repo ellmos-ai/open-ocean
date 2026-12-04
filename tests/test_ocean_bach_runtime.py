@@ -110,19 +110,23 @@ a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
     return provider, components, gui_root
 
 
-@pytest.mark.parametrize("linked_python", [False, True])
-def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path, monkeypatch, linked_python):
+@pytest.mark.parametrize(("linked_python", "isolated"), [(False, False), (True, False), (False, True)])
+def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path, monkeypatch, linked_python, isolated):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider, components, gui_root = _components(workspace)
     calls = []
+    python_executable = Path(sys.executable)
     if linked_python:
         link = tmp_path / "venv-python"
         try:
-            link.symlink_to(Path(sys.executable))
+            link.symlink_to(python_executable)
         except OSError:
             pytest.skip("symbolic links are unavailable in this test workspace")
-        monkeypatch.setattr(lifecycle.sys, "executable", str(link))
+        python_executable = link
+    monkeypatch.setattr(lifecycle, "sys", SimpleNamespace(
+        executable=str(python_executable), flags=SimpleNamespace(isolated=isolated),
+    ))
 
     def verify(path, commit, digest):
         calls.append((path, commit, digest))
@@ -136,7 +140,14 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
 
     assert calls == [(gui_root, "a" * 40, "b" * 64)]
     assert spec["runtime_id"] == "bach"
-    assert spec["command"] == [sys.executable, "-m", "gui.server", "--host", "127.0.0.1", "--port", "8123"]
+    assert spec["command"][0] == str(python_executable)
+    assert spec["command"][-4:] == ["--host", "127.0.0.1", "--port", "8123"]
+    if isolated:
+        assert spec["command"][1] == "-c"
+        assert 'runpy.run_module("gui.server"' in spec["command"][2]
+        assert Path(spec["command"][3]) == (workspace / "modules" / "bach" / "system").resolve()
+    else:
+        assert spec["command"][1:3] == ["-m", "gui.server"]
     assert spec["cwd"] == str(workspace.resolve())
     assert spec["bind"] == {"host": "127.0.0.1", "port": 8123}
     assert spec["health_url"] == "http://127.0.0.1:8123/api/health"

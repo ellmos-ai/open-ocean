@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -41,6 +42,15 @@ a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
 """,
         encoding="utf-8",
     )
+    (module / "system" / "gui" / "kit_manifest.json").write_text(json.dumps({
+        "schema": "ellmos-system-gui.kit-manifest.v1",
+        "pinned_source_commit": "a" * 40,
+        "version": "0.2.42",
+        "dist_manifest_schema": "ellmos-system-gui.dist.v1",
+        "expected_page_count": 1,
+        "release_archive": "fixture.zip",
+        "release_archive_sha256": "b" * 64,
+    }), encoding="utf-8")
     gui_root = root / "modules" / "ellmos-system-gui"
     (gui_root / "dist").mkdir(parents=True)
     provider = RuntimeProvider(
@@ -90,6 +100,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
         return SimpleNamespace(installed_verified=True)
 
     monkeypatch.setattr(lifecycle, "verify_installed_gui", verify)
+    monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
     spec = _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123)
 
     assert calls == [(gui_root, "a" * 40, "b" * 64)]
@@ -101,17 +112,25 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
     for key in (
         "BACH_DB", "BACH_LOCAL_DIR", "BACH_BACKUPS_DIR", "BACH_SLOTS_CONFIG_PATH",
         "BACH_CATALOG_AI_ROOT", "BACH_CATALOG_SKILLS_REGISTRY", "BACH_CATALOG_GITHUBBOT_CONFIG",
-        "BACH_CATALOG_SYNC_ROOT", "HOME", "USERPROFILE", "OneDrive",
+        "BACH_CATALOG_SYNC_ROOT", "BACH_DATA_DIR", "BACH_RUNTIME_DIR", "ELLMOS_MODULES_ROOT",
+        "ELLMOS_SKILLS_REPO", "REPOS_ROOT", "HOME", "USERPROFILE", "OneDrive",
     ):
         assert Path(spec["env"][key]).resolve().is_relative_to((workspace / "state").resolve())
     assert Path(spec["env"]["ELLMOS_SYSTEM_GUI_DIST"]).resolve().is_relative_to(workspace.resolve())
     assert spec["env"]["BACH_IDLE_WORKER"] == "0"
     assert spec["env"]["BACH_ALLOW_ONEDRIVE_DB_FALLBACK"] == "0"
+    assert spec["env"]["BACH_CONTROL_HOST"] == "127.0.0.1"
+    assert spec["env"]["BACH_CONTROL_PORT"] == "0"
+    assert spec["inherit_env"] is False
     assert spec["env"]["ELLMOS_SYSTEM_GUI_DIST"] == str((gui_root / "dist").resolve())
     assert str(Path.home() / "OneDrive").casefold() not in json.dumps(spec).casefold()
     plan = lifecycle_plan({"components": components, "composition": {"id": "fixture-bach"}})
     assert plan["runtime"]["id"] == "bach"
     assert plan["readiness"]["runtime_host"] is True
+    mismatched = json.loads(json.dumps(components))
+    mismatched[1]["detail"]["source_commit"] = "c" * 40
+    with pytest.raises(LifecycleError, match="GUI-Kit-Pin und OCEAN-GUI-Archiv-Pin"):
+        _bach_runtime_spec(provider, mismatched, workspace, workspace / "manifest.json", "127.0.0.1", 8123)
     monkeypatch.setattr(lifecycle, "verify_installed_gui", lambda *_: SimpleNamespace(installed_verified=False))
     with pytest.raises(LifecycleError, match="GUI-Distribution fehlt"):
         _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123)
@@ -124,11 +143,25 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
         _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "0.0.0.0", 8123)
 
 
+def test_missing_bach_web_dependencies_fail_before_runtime_launch(tmp_path):
+    with patch.object(lifecycle.subprocess, "run") as run:
+        run.return_value.returncode = 1
+        run.return_value.stderr = "ModuleNotFoundError: No module named 'httpx'"
+        with pytest.raises(LifecycleError, match="geprüfte FastAPI-/HTTPX-/Uvicorn-Abhängigkeiten"):
+            lifecycle._validate_bach_dependencies(
+                Path(sys.executable), tmp_path, {"HOME": str(tmp_path / "home")},
+            )
+    command = run.call_args.args[0]
+    assert command[0] == sys.executable
+    assert command[2] == "import fastapi, httpx, uvicorn"
+
+
 def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     _provider, components, _gui_root = _components(workspace)
     monkeypatch.setattr(lifecycle, "verify_installed_gui", lambda *_: SimpleNamespace(installed_verified=True))
+    monkeypatch.setattr(lifecycle, "_validate_bach_dependencies", lambda *_: None)
     port_sock = socket.socket()
     port_sock.bind(("127.0.0.1", 0))
     port = port_sock.getsockname()[1]

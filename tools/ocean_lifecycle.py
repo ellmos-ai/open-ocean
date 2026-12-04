@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from tools.module_binding import bound_module_dir
+from tools.runtime_supervisor import _child_environment
 from tools.source_pins import DEFAULT_SOURCE_PINS
 from tools.gui_release import GuiReleaseError, verify_installed_gui
 
@@ -515,6 +516,30 @@ def _bach_runtime_spec(
     server_module = system_root / "gui" / "server.py"
     if not server_module.is_file():
         raise LifecycleError(f"BACH-GUI-Service fehlt unter {server_module}.")
+    kit_manifest_path = system_root / "gui" / "kit_manifest.json"
+    try:
+        kit_manifest = json.loads(kit_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LifecycleError("BACH hat keinen lesbaren Pin für sein gemeinsames GUI-Kit.") from exc
+    if not isinstance(kit_manifest, dict):
+        raise LifecycleError("BACH-GUI-Kit-Pin ist kein JSON-Objekt.")
+    kit_commit = kit_manifest.get("pinned_source_commit")
+    kit_archive_sha256 = kit_manifest.get("release_archive_sha256")
+    kit_version = kit_manifest.get("version")
+    kit_page_count = kit_manifest.get("expected_page_count")
+    kit_archive = kit_manifest.get("release_archive")
+    if (
+        kit_manifest.get("schema") != "ellmos-system-gui.kit-manifest.v1"
+        or kit_manifest.get("dist_manifest_schema") != "ellmos-system-gui.dist.v1"
+        or not isinstance(kit_commit, str) or len(kit_commit) != 40
+        or any(char not in "0123456789abcdef" for char in kit_commit)
+        or not isinstance(kit_archive_sha256, str) or len(kit_archive_sha256) != 64
+        or any(char not in "0123456789abcdef" for char in kit_archive_sha256)
+        or not isinstance(kit_version, str) or not kit_version
+        or isinstance(kit_page_count, bool) or not isinstance(kit_page_count, int) or kit_page_count < 1
+        or not isinstance(kit_archive, str) or Path(kit_archive).name != kit_archive or not kit_archive.endswith(".zip")
+    ):
+        raise LifecycleError("BACH-GUI-Kit-Pin ist unvollständig oder ungültig.")
 
     gui_components = [
         item for item in components
@@ -525,6 +550,11 @@ def _bach_runtime_spec(
     if len(gui_components) != 1:
         raise LifecycleError("BACH benötigt genau eine deklarierte gemeinsame GUI-Installation.")
     gui_detail = gui_components[0].get("detail") or {}
+    if (
+        kit_commit != gui_detail.get("source_commit")
+        or kit_archive_sha256 != gui_detail.get("archive_sha256")
+    ):
+        raise LifecycleError("BACH-GUI-Kit-Pin und OCEAN-GUI-Archiv-Pin stimmen nicht überein.")
     try:
         if gui_components[0].get("ref") != "module:ellmos-system-gui":
             raise ValueError("unexpected shared GUI module ref")
@@ -546,12 +576,10 @@ def _bach_runtime_spec(
     local_root = state_root / "local"
     data_root = state_root / "data"
     catalog_root = data_root / "catalog"
-    for path in (
-        home_root, local_root, data_root, data_root / "backups", catalog_root,
-        catalog_root / "skills" / "registry", catalog_root / "githubbot", catalog_root / "sync",
-        state_root / "onedrive-empty",
-    ):
-        path.mkdir(parents=True, exist_ok=True)
+    runtime_root = state_root / "runtime"
+    modules_root = catalog_root / "modules"
+    repos_root = catalog_root / "repos"
+    skills_repo_root = catalog_root / "skills"
     runtime_env = {
         # BACH has several legacy Path.home() consumers. Pin all user-state
         # roots into this composition so the adapter cannot fall back to the
@@ -566,10 +594,15 @@ def _bach_runtime_spec(
         "XDG_DATA_HOME": str(home_root / ".local" / "share"),
         "XDG_CACHE_HOME": str(home_root / ".cache"),
         "OneDrive": str(state_root / "onedrive-empty"),
+        "ELLMOS_MODULES_ROOT": str(modules_root),
+        "ELLMOS_SKILLS_REPO": str(skills_repo_root),
+        "REPOS_ROOT": str(repos_root),
         "PYTHONPATH": str(system_root.resolve(strict=False)),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUTF8": "1",
         "BACH_DB": str((data_root / "bach.db").resolve(strict=False)),
+        "BACH_DATA_DIR": str(data_root),
+        "BACH_RUNTIME_DIR": str(runtime_root),
         "BACH_LOCAL_DIR": str(local_root),
         "BACH_BACKUPS_DIR": str(data_root / "backups"),
         "BACH_SLOTS_CONFIG_PATH": str(data_root / "slots_config.json"),
@@ -579,18 +612,53 @@ def _bach_runtime_spec(
         "BACH_CATALOG_SYNC_ROOT": str(catalog_root / "sync"),
         "BACH_ALLOW_ONEDRIVE_DB_FALLBACK": "0",
         "BACH_IDLE_WORKER": "0",
+        "BACH_CONTROL_HOST": "127.0.0.1",
+        "BACH_CONTROL_PORT": "0",
+        "BACH_CONTROL_ALLOW_REMOTE": "0",
         "ELLMOS_SYSTEM_GUI_DIST": str((gui_root / "dist").resolve(strict=False)),
     }
+    python_executable = Path(sys.executable).resolve(strict=True)
+    _validate_bach_dependencies(python_executable, workspace, runtime_env)
+    for path in (
+        home_root, local_root, data_root, data_root / "backups", catalog_root,
+        catalog_root / "skills" / "registry", catalog_root / "githubbot", catalog_root / "sync",
+        runtime_root, modules_root, repos_root, state_root / "onedrive-empty",
+    ):
+        path.mkdir(parents=True, exist_ok=True)
     base_url = f"http://127.0.0.1:{port}"
     return {
         "runtime_id": provider.id,
-        "command": [sys.executable, "-m", "gui.server", "--host", host, "--port", str(port)],
+        "inherit_env": False,
+        "command": [str(python_executable), "-m", "gui.server", "--host", host, "--port", str(port)],
         "cwd": str(workspace.resolve(strict=False)),
         "env": runtime_env,
         "bind": {"host": host, "port": port},
         "runtime_url": base_url,
         "health_url": f"{base_url}/api/health",
     }
+
+
+def _validate_bach_dependencies(python_executable: Path, workspace: Path, runtime_env: dict[str, str]) -> None:
+    """Fail before launch if the isolated BACH interpreter lacks its web-server dependencies."""
+    try:
+        proc = subprocess.run(
+            [str(python_executable), "-c", "import fastapi, httpx, uvicorn"],
+            cwd=workspace,
+            env=_child_environment({"inherit_env": False, "env": runtime_env}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError("Der isolierte BACH-Python-Interpreter ist nicht ausführbar.") from exc
+    if proc.returncode != 0:
+        diagnostic = (proc.stderr.strip() or proc.stdout.strip() or "Importprüfung fehlgeschlagen")[:1000]
+        raise LifecycleError(
+            "BACH kann nicht starten: der deklarierte Workspace-Python benötigt installierte, "
+            f"geprüfte FastAPI-/HTTPX-/Uvicorn-Abhängigkeiten ({diagnostic})."
+        )
 
 
 def _runtime_spec_for_provider(
@@ -870,6 +938,7 @@ def _start_runtime_locked(
         "schema": "ellmos.open-ocean-runtime-spec.v1",
         "instance_id": str(uuid.uuid4()),
         **launch,
+        "bind": launch.get("bind", {"host": host, "port": port}),
         "state_path": str(state_path.resolve(strict=False)),
         "log_path": str((workspace / "logs" / "runtime.log").resolve(strict=False)),
     }

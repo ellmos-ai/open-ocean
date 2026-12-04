@@ -56,6 +56,48 @@ class _FakeChild:
 
 
 class RuntimeSupervisorStateTests(unittest.TestCase):
+    def test_explicit_child_environment_drops_host_tokens_and_paths(self) -> None:
+        host_environment = {
+            "PATH": r"C:\Windows\System32",
+            "SYSTEMROOT": r"C:\Windows",
+            "OPENAI_API_KEY": "provider-sentinel",
+            "OneDriveConsumer": r"C:\Users\User\OneDrive",
+            "OneDriveCommercial": r"C:\Users\User\OneDriveCommercial",
+            "BACH_DATA_DIR": r"C:\Users\User\AppData\Local\BACH",
+            "BACH_RUNTIME_DIR": r"C:\Users\User\.bach\runtime",
+            "BACH_CONTROL_TOKEN": "control-sentinel",
+            "BACH_CONTROL_API_TOKEN": "control-api-sentinel",
+            "ANTHROPIC_API_KEY": "provider-two-sentinel",
+            "GITHUB_TOKEN": "github-sentinel",
+            "AWS_SECRET_ACCESS_KEY": "cloud-sentinel",
+            "OCEAN_RUNTIME_TOKEN": "supervisor-sentinel",
+        }
+        runtime_spec = {
+            "inherit_env": False,
+            "env": {"HOME": r"C:\scratch\home", "BACH_DB": r"C:\scratch\state\bach.db"},
+        }
+        with patch.dict(os.environ, host_environment, clear=True):
+            child_env = runtime_supervisor._child_environment(runtime_spec)
+
+        self.assertEqual(child_env["PATH"], host_environment["PATH"])
+        self.assertEqual(child_env["SYSTEMROOT"], host_environment["SYSTEMROOT"])
+        self.assertEqual(child_env["HOME"], runtime_spec["env"]["HOME"])
+        self.assertEqual(child_env["BACH_DB"], runtime_spec["env"]["BACH_DB"])
+        for key in (
+            "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY",
+            "OneDriveConsumer", "OneDriveCommercial", "BACH_DATA_DIR", "BACH_RUNTIME_DIR",
+            "BACH_CONTROL_TOKEN", "BACH_CONTROL_API_TOKEN", "OCEAN_RUNTIME_TOKEN",
+        ):
+            self.assertNotIn(key, child_env)
+
+    def test_child_environment_inherits_by_default_for_existing_specs(self) -> None:
+        with patch.dict(os.environ, {"OCEAN_RUNTIME_TOKEN": "supervisor-sentinel", "OCEAN_TEST_SENTINEL": "present"}):
+            child_env = runtime_supervisor._child_environment({"env": {"OCEAN_SPEC_VALUE": "value"}})
+
+        self.assertNotIn("OCEAN_RUNTIME_TOKEN", child_env)
+        self.assertEqual(child_env["OCEAN_TEST_SENTINEL"], "present")
+        self.assertEqual(child_env["OCEAN_SPEC_VALUE"], "value")
+
     def test_private_state_acl_fails_closed_on_icacls_error(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             state_path = Path(temporary_directory) / "ocean.runtime.json"

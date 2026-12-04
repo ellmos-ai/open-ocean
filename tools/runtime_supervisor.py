@@ -34,6 +34,10 @@ POSIX_SIGTERM = getattr(signal, "SIGTERM", 15)
 POSIX_SIGKILL = getattr(signal, "SIGKILL", 9)
 POSIX_GROUP_POLL_SECONDS = 0.05
 REAP_WAIT_SECONDS = 5.0  # bounded: a child whose kill() failed must not hang the supervisor
+CHILD_ENV_PASSTHROUGH = (
+    "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "COMSPEC",
+    "LANG", "LC_ALL", "TMPDIR",
+)
 
 
 def _now() -> str:
@@ -415,6 +419,23 @@ def _reap_unassigned_child(child: subprocess.Popen[Any]) -> str | None:
     return "; ".join(problems) or None
 
 
+def _child_environment(spec: dict[str, Any]) -> dict[str, str]:
+    """Build the runtime environment, optionally without inheriting host secrets."""
+    inherit_env = spec.get("inherit_env", True)
+    if not isinstance(inherit_env, bool):
+        raise ValueError("inherit_env must be a boolean")
+    if inherit_env:
+        env = os.environ.copy()
+    else:
+        env = {key: os.environ[key] for key in CHILD_ENV_PASSTHROUGH if key in os.environ}
+    env.pop("OCEAN_RUNTIME_TOKEN", None)
+    configured = spec.get("env") or {}
+    if not isinstance(configured, dict):
+        raise ValueError("runtime env must be an object")
+    env.update({str(key): str(value) for key, value in configured.items()})
+    return env
+
+
 def supervise(spec_path: Path) -> int:
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     if spec.get("schema") != "ellmos.open-ocean-runtime-spec.v1":
@@ -430,9 +451,7 @@ def supervise(spec_path: Path) -> int:
     state_path = Path(spec["state_path"])
     log_path = Path(spec["log_path"])
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env.pop("OCEAN_RUNTIME_TOKEN", None)
-    env.update({str(k): str(v) for k, v in (spec.get("env") or {}).items()})
+    env = _child_environment(spec)
     creationflags = 0
     start_new_session = os.name != "nt"
     if os.name == "nt":

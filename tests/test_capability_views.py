@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from tools.capability_views import ocean_inventory, skill_library
 from tools.catalog_projection import _redact
+from tools import catalog_projection
 from tools.gui_bridge import GuiBridge, mount_gui_bridge, bridge_from_workspace
 from tests.test_catalog_projection import _workspace
 
@@ -25,7 +26,8 @@ LIB_ITEM = {"id", "name", "category", "version", "symbol", "source_version", "ev
 HEADERS = {"x-test-session": "ok"}
 
 
-def test_ocean_inventory_contract(tmp_path):
+def test_ocean_inventory_contract(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
     result = ocean_inventory(workspace=_workspace(tmp_path))
     assert set(result) == OCEAN_TOP and result["schema"] == "bach.capability-inventory.v1"
     # GUI rule (ellmos-system-gui software-catalog.mjs catalogMatches)
@@ -39,6 +41,22 @@ def test_ocean_inventory_contract(tmp_path):
     assert all(i["runtime_active"] is None and i["path"].startswith("<workspace>/") for i in result["items"])
     assert result["sources"][0]["available"] is True and result["errors"] == []
     assert "someone" not in json.dumps(result) and str(tmp_path) not in json.dumps(result)
+
+
+def test_ocean_inventory_uses_one_install_receipt_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    ws = _workspace(tmp_path)
+    original = catalog_projection._read_bytes
+    reads = []
+
+    def counted(path, root, *args, **kwargs):
+        if Path(path).name == "ocean.install.json":
+            reads.append(Path(path))
+        return original(path, root, *args, **kwargs)
+
+    monkeypatch.setattr(catalog_projection, "_read_bytes", counted)
+    result = ocean_inventory(workspace=ws)
+    assert result["items"] and reads == [ws / "ocean.install.json"]
 
 
 def test_ocean_inventory_without_install_state_is_honest_empty(tmp_path):

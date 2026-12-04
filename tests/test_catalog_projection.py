@@ -6,6 +6,8 @@ import json
 import os
 import re
 import subprocess
+import uuid
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from tools import catalog_projection
+from tools.install_binding import installation_binding, new_install_binding
 from tools.catalog_projection import KINDS, observe
 from tools.gui_bridge import GuiBridge, mount_gui_bridge
 
@@ -131,9 +134,23 @@ def check_contract(result: dict) -> None:
 def _workspace(tmp_path: Path, *, skills=True, modules=True) -> Path:
     ws = tmp_path / "ws"
     ws.mkdir()
+    alpha_dir = ws / "modules" / "alpha"
+    alpha_commit = None
+    if modules:
+        alpha_dir.mkdir(parents=True)
+        env = os.environ.copy()
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        subprocess.run(["git", "init", "-q"], cwd=alpha_dir, env=env, check=True)
+        (alpha_dir / "README.md").write_text("fixture\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=alpha_dir, env=env, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "fixture"], cwd=alpha_dir, env=env, check=True)
+        alpha_commit = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=alpha_dir, env=env,
+                                      capture_output=True, text=True, check=True).stdout.strip()
     components = [
         {"ref": "module:alpha", "kind": "module", "from_bundles": ["b-one"], "requirement": "required", "status": "resolved",
-         "detail": {"catalog_id": "alpha", "repository": "https://github.com/x/alpha", "kind": "tool", "visibility": "public",
+         "detail": {"catalog_id": "alpha", "binding": {"placement_id": "alpha", "commit": alpha_commit},
+                    "repository": "https://github.com/x/alpha", "kind": "tool", "visibility": "public",
                     "provides": ["a.cap"], "requires": ["b.cap"], "source_commit": "f" * 40,
                     "local_path": "C:\\Users\\someone\\OneDrive\\alpha"}},
         {"ref": "module:beta", "kind": "module", "from_bundles": ["b-one"], "requirement": "optional", "status": "unresolved",
@@ -143,17 +160,24 @@ def _workspace(tmp_path: Path, *, skills=True, modules=True) -> Path:
         {"ref": "software:app", "kind": "software", "from_bundles": [], "requirement": "optional", "status": "unresolved",
          "detail": {"reason": "unknown component kind"}},
     ]
-    state = {"schema": "ellmos.open-ocean-install-state.v1", "recorded_at": "2026-10-11T04:27:45+00:00",
-             "workspace": str(ws), "plan": {"composition": {"id": "demo-system"}, "transaction": {
+    transaction = {
                  "components": components,
-                 "fetch": [{"ref": "module:beta", "action": "fetched", "detail": {"sha": "d" * 40}}],
+                 "fetch": ([{"ref": "module:alpha", "action": "fetched", "detail": {"sha": alpha_commit}},
+                            {"ref": "module:beta", "action": "fetched", "detail": {"sha": "d" * 40}}]
+                           if modules else [{"ref": "module:beta", "action": "fetched", "detail": {"sha": "d" * 40}}]),
                  "activate": [{"skill_name": "demo-skill", "ref": "skill:demo-skill", "action": "activated"},
                               {"skill_name": "../evil", "ref": "skill:evil", "action": "activated"}],
-                 "verify": {"results": [{"bundle_ref": "b-one", "pinned_hash": "e" * 64, "ok": True}]}}}}
-    (ws / "ocean.install.json").write_text(json.dumps(state), encoding="utf-8")
+                 "verify": {"results": [{"bundle_ref": "b-one", "pinned_hash": "e" * 64, "ok": True}]}}
+    state = {"schema": "ellmos.open-ocean-install-state.v1", "recorded_at": "2026-10-11T04:27:45+00:00",
+             "workspace": str(ws.resolve()), "binding": new_install_binding("TEST-HOST"),
+             "plan": {"composition": {"id": "demo-system"}, "transaction": transaction}}
+    install_bytes = json.dumps(state).encode("utf-8")
+    (ws / "ocean.install.json").write_bytes(install_bytes)
+    (ws / "ocean.runtime.json").write_text(json.dumps({
+        "schema": "ellmos.open-ocean-runtime-state.v1", "instance_id": str(uuid.uuid4()), "status": "stopped",
+        "install_binding": installation_binding(state, install_bytes, ws, hostname="TEST-HOST"),
+    }), encoding="utf-8")
     if modules:
-        (ws / "modules" / "alpha" / ".git").mkdir(parents=True)
-        (ws / "modules" / "alpha" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         (ws / "modules" / "gamma").mkdir(parents=True)  # placed copy without any identity proof
     if skills:
         (ws / "skills" / "demo-skill").mkdir(parents=True)
@@ -166,6 +190,50 @@ def test_contract_types_and_counts(tmp_path):
     result = observe(workspace=_workspace(tmp_path))
     check_contract(result)
     assert result["counts"] == {"module": 3, "bundle": 1, "stack": 1, "skill": 1, "satellite": 0}
+
+
+def test_observe_uses_one_install_receipt_snapshot(tmp_path, monkeypatch):
+    ws = _workspace(tmp_path)
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    original = catalog_projection._read_bytes
+    reads = []
+
+    def counted(path, root, *args, **kwargs):
+        if Path(path).name == "ocean.install.json":
+            reads.append(Path(path))
+        return original(path, root, *args, **kwargs)
+
+    monkeypatch.setattr(catalog_projection, "_read_bytes", counted)
+    result = observe(workspace=ws)
+    assert result["origin"]["instance_id"]
+    assert reads == [ws / "ocean.install.json"]
+
+
+def test_gui_installation_uses_hash_verified_gui_receipt_and_installer_pin(tmp_path, monkeypatch):
+    ws = _workspace(tmp_path)
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    install = json.loads((ws / "ocean.install.json").read_text(encoding="utf-8"))
+    transaction = install["plan"]["transaction"]
+    component = transaction["components"][0]
+    commit = component["detail"]["binding"]["commit"]
+    component["ref"] = "module:ellmos-system-gui"
+    component["detail"].update(catalog_id="ellmos-system-gui", archive_sha256="a" * 64)
+    component["detail"]["binding"]["placement_id"] = "ellmos-system-gui"
+    fetched = {"detail": {"sha": commit}}
+    gui_dir = ws / "modules" / "ellmos-system-gui"
+    gui_dir.mkdir(parents=True)
+    raw = (ws / "ocean.install.json").read_bytes()
+    binding = installation_binding(install, raw, ws, hostname="TEST-HOST")
+    calls = []
+
+    def verify(path, *, source_commit, archive_sha256):
+        calls.append((path, source_commit, archive_sha256))
+        return SimpleNamespace(installed_verified=True)
+
+    monkeypatch.setattr("tools.gui_consumer.verify_installed_gui", verify)
+    assert catalog_projection.module_state(ws, "ellmos-system-gui", component, fetched, binding) == (
+        True, "bound_install_receipt+host_generation+verified_gui_release")
+    assert calls == [(gui_dir, commit, "a" * 64)]
 
 
 def test_contract_check_has_a_negative_control(tmp_path):
@@ -215,15 +283,17 @@ def test_contract_check_accepts_populated_substructures(tmp_path):
     check_contract(good)
 
 
-def test_items_come_from_the_composition_not_from_mocks(tmp_path):
+def test_items_come_from_the_composition_not_from_mocks(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
     result = observe(workspace=_workspace(tmp_path))
     by = {(i["type"], i["id"]): i for i in result["items"]}
     alpha, beta, gamma = by[("module", "alpha")], by[("module", "beta")], by[("module", "gamma")]
-    assert alpha["measured"]["installed"] is True and alpha["measured"]["evidence"] == "install_state+git_head"
+    assert alpha["measured"]["installed"] is True
+    assert alpha["measured"]["evidence"] == "bound_install_receipt+host_generation+pinned_commit"
     assert beta["measured"]["installed"] is False
-    assert gamma["measured"]["installed"] is None and gamma["measured"]["evidence"] == "install_state+directory_without_proof"
+    assert gamma["measured"]["installed"] is None and gamma["measured"]["evidence"] == "bound_install_receipt+pin_missing"
     assert beta["pin"]["commit"] == "d" * 40 and beta["status"] == "unresolved"
-    assert alpha["pin"]["commit"] is None  # detail.source_commit is not an install proof
+    assert re.fullmatch(r"[0-9a-f]{40}", alpha["pin"]["commit"])
     assert by[("bundle", "b-one")]["pin"] == {"commit": None, "content_hash": "e" * 64, "source_version": None, "verified": True}
     assert {r["target"] for r in by[("bundle", "b-one")]["relations"]} == {"module:alpha", "module:beta"}
     assert by[("skill", "demo-skill")]["description"] == "Does demo things <pfad>"
@@ -231,10 +301,53 @@ def test_items_come_from_the_composition_not_from_mocks(tmp_path):
     assert all(i["git"]["state"] == "unknown" for i in result["items"])
 
 
-def test_empty_head_file_is_no_proof(tmp_path):
+def test_empty_head_file_is_no_proof(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
     ws = _workspace(tmp_path)
     (ws / "modules" / "alpha" / ".git" / "HEAD").write_text("", encoding="utf-8")
     by = {i["id"]: i for i in observe(workspace=ws, kind="module")["items"]}
+    assert by["alpha"]["measured"]["installed"] is None
+
+
+def test_git_head_alone_or_wrong_pin_is_not_install_proof(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    ws = _workspace(tmp_path)
+    alpha = ws / "modules" / "alpha"
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--allow-empty", "-qm", "foreign revision"], cwd=alpha, check=True)
+
+    by = {item["id"]: item for item in observe(workspace=ws, kind="module")["items"]}
+    assert by["alpha"]["measured"]["installed"] is None
+    assert by["alpha"]["measured"]["evidence"] == "bound_install_receipt+module_pin_mismatch"
+
+
+def test_installation_proof_does_not_depend_on_runtime_liveness(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    ws = _workspace(tmp_path)
+    (ws / "ocean.runtime.json").unlink()
+
+    result = observe(workspace=ws, kind="module")
+    by = {item["id"]: item for item in result["items"]}
+    assert by["alpha"]["measured"]["installed"] is True
+    assert result["origin"]["instance_id"] is None
+
+
+@pytest.mark.parametrize("case", ["missing-binding", "foreign-host", "invalid-generation"])
+def test_missing_or_foreign_install_binding_keeps_state_unknown(tmp_path, monkeypatch, case):
+    monkeypatch.setattr(catalog_projection.platform, "node", lambda: "TEST-HOST")
+    ws = _workspace(tmp_path)
+    install_path = ws / "ocean.install.json"
+    install = json.loads(install_path.read_text(encoding="utf-8"))
+    if case == "missing-binding":
+        install.pop("binding")
+    elif case == "foreign-host":
+        install["binding"]["host_id"] = "OTHER-HOST"
+    else:
+        install["binding"]["generation_id"] = "not-a-generation"
+    install_path.write_text(json.dumps(install), encoding="utf-8")
+
+    result = observe(workspace=ws, kind="module")
+    by = {item["id"]: item for item in result["items"]}
     assert by["alpha"]["measured"]["installed"] is None
 
 

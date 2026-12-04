@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from tools.install_binding import installation_binding, runtime_binding_matches
+
 SCHEMA = "bach.catalog.v1"
 KINDS = ("module", "bundle", "stack", "skill", "satellite")
 MAX_ITEMS = 5000
@@ -230,52 +232,108 @@ def _redact(node: Any, counter: list[int]) -> Any:
     return node
 
 
-def _load_install(workspace: Path, sources: list[dict]) -> tuple[dict, dict]:
-    """Return (transaction, plan); empty dicts when the install state is unusable."""
+def _load_install_snapshot(workspace: Path, sources: list[dict]) -> tuple[dict, dict, dict, bytes]:
+    """Read the installer receipt once and return its projection and exact byte snapshot."""
     src = _Source("ocean_install_state", "composition", "<workspace>/" + INSTALL_STATE)
     sources.append(src.record)
     path = _child(workspace, INSTALL_STATE)
     if path is None:
         src.fail("unsafe_path")
-        return {}, {}
+        return {}, {}, {}, b""
     try:
         raw, mtime = _read_bytes(path, workspace)
         data = json.loads(raw.decode("utf-8-sig"))
     except FileNotFoundError:
         src.record["error"] = "file_missing"
-        return {}, {}
+        return {}, {}, {}, b""
     except (OSError, ValueError, UnicodeError) as exc:
         src.fail(type(exc).__name__)
-        return {}, {}
+        return {}, {}, {}, b""
     plan = _dict(_dict(data).get("plan"))
     transaction = _dict(plan.get("transaction"))
     if _dict(data).get("schema") != "ellmos.open-ocean-install-state.v1" or not isinstance(transaction.get("components"), list):
         src.fail("install_state_unsupported")
-        return {}, {}
+        return {}, {}, {}, b""
     src.mark_available(hashlib.sha256(raw).hexdigest(), mtime, _text(data.get("schema"), 120), data.get("recorded_at"))
+    return transaction, plan, _dict(data), raw
+
+
+def _load_install(workspace: Path, sources: list[dict]) -> tuple[dict, dict]:
+    """Compatibility wrapper returning only (transaction, plan)."""
+    transaction, plan, _install, _raw = _load_install_snapshot(workspace, sources)
     return transaction, plan
 
 
-def module_state(workspace: Path, module_id: str) -> tuple[bool | None, str]:
-    """(installed, evidence). True only with a readable identity proof (git HEAD or the GUI release receipt);
-    False when the directory is absent; None for a directory without proof (e.g. a placed copy without .git)."""
+def _bound_install(workspace: Path, install: dict, raw: bytes) -> dict | None:
+    """Validate the already-read receipt snapshot; do not reread a mutable path."""
+    return installation_binding(install, raw, workspace)
+
+
+def module_state(
+    workspace: Path,
+    module_id: str,
+    component: dict,
+    fetched: dict,
+    install_binding: dict | None,
+) -> tuple[bool | None, str]:
+    """Measure only modules tied to the current host/generation and installer pin."""
+    if install_binding is None:
+        return None, "install_receipt_unbound"
     directory = _child(workspace, "modules", module_id)
     if directory is None or not directory.is_dir():
-        return False, "install_state+directory_absent"
-    for proof in ((".git", "HEAD"), (".ocean-gui-release.json",)):
-        path = _child(workspace, "modules", module_id, *proof)
-        if path is None:
-            continue
+        return False, "bound_install_receipt+directory_absent"
+    if component.get("status") != "resolved":
+        return None, "bound_install_receipt+component_unresolved"
+    detail = _dict(component.get("detail"))
+    binding = _dict(detail.get("binding"))
+    expected = _text(_dict(fetched.get("detail")).get("sha") or binding.get("commit"), 80)
+    if not expected or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", expected):
+        return None, "bound_install_receipt+pin_missing"
+    if module_id == "ellmos-system-gui":
+        archive_sha = _text(detail.get("archive_sha256"), 64)
+        if not archive_sha or not re.fullmatch(r"[0-9a-fA-F]{64}", archive_sha):
+            return None, "bound_install_receipt+gui_pin_missing"
         try:
-            raw, _ = _read_bytes(path, workspace, 64 * 1024)
-        except (OSError, ValueError):
-            continue
-        if raw.strip():
-            return True, "install_state+" + ("git_head" if proof[0] == ".git" else "release_receipt")
-    return None, "install_state+directory_without_proof"
+            from tools.gui_consumer import verify_installed_gui
+            verified = verify_installed_gui(
+                directory,
+                source_commit=expected,
+                archive_sha256=archive_sha,
+            )
+        except (ImportError, OSError, ValueError, TypeError):
+            return None, "bound_install_receipt+gui_release_unverified"
+        if not verified.installed_verified:
+            return None, "bound_install_receipt+gui_release_unverified"
+        return True, "bound_install_receipt+host_generation+verified_gui_release"
+    git_dir = _child(workspace, "modules", module_id, ".git")
+    if git_dir is None or not (git_dir.is_dir() or git_dir.is_file()):
+        return None, "bound_install_receipt+module_identity_missing"
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        root_result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5, env=env, check=False,
+        )
+        if root_result.returncode != 0 or Path(root_result.stdout.strip()).resolve() != directory.resolve():
+            return None, "bound_install_receipt+module_identity_unreadable"
+        result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, timeout=5, env=env, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "bound_install_receipt+module_identity_unreadable"
+    actual = result.stdout.strip()
+    if result.returncode != 0 or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", actual):
+        return None, "bound_install_receipt+module_identity_unreadable"
+    if actual.casefold() != expected.casefold():
+        return None, "bound_install_receipt+module_pin_mismatch"
+    return True, "bound_install_receipt+host_generation+pinned_commit"
 
 
-def _modules(transaction: dict, workspace: Path, stamp: str | None) -> list[dict]:
+def _modules(transaction: dict, workspace: Path, stamp: str | None,
+             install_binding: dict | None) -> list[dict]:
     fetch = {x.get("ref"): _dict(x) for x in _list(transaction.get("fetch")) if isinstance(x, dict)}
     items = []
     for comp in _list(transaction.get("components")):
@@ -298,8 +356,9 @@ def _modules(transaction: dict, workspace: Path, stamp: str | None) -> list[dict
         item["pin"]["content_hash"] = _text(detail.get("archive_sha256"), 100)
         item["relations"] = [{"kind": "requires", "target": t, "target_type": "capability",
                               "requirement": "required", "basis": "declared"} for t in item["requires"]]
-        installed, evidence = module_state(workspace, module_id)
+        installed, evidence = module_state(workspace, module_id, comp, fetched, install_binding)
         item["measured"].update(installed=installed, observed_at=stamp, connection_state="unverified",
+                                host=install_binding.get("host_id") if install_binding else None,
                                 evidence=evidence)
         items.append(item)
     return items
@@ -394,14 +453,17 @@ def _code_commit() -> str | None:
     return value if out.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", value) else None
 
 
-def _origin(workspace: Path) -> dict:
+def _origin(workspace: Path, install: dict, install_bytes: bytes) -> dict:
     """Where this answer comes from: code commit and runtime instance (never the control channel)."""
     instance = None
     path = _child(workspace, RUNTIME_STATE)
-    if path and path.is_file():
+    binding = _bound_install(workspace, install, install_bytes)
+    if path and path.is_file() and binding is not None:
         try:
             raw, _ = _read_bytes(path, workspace, 1024 * 1024)
-            instance = _text(_dict(json.loads(raw.decode("utf-8-sig"))).get("instance_id"), 80)
+            runtime = _dict(json.loads(raw.decode("utf-8-sig")))
+            if runtime_binding_matches(install, install_bytes, runtime, workspace):
+                instance = _text(runtime.get("instance_id"), 80)
         except (OSError, ValueError, UnicodeError):
             instance = None
     return {"provider": "open-ocean", "code_commit": _code_commit(), "instance_id": instance,
@@ -429,12 +491,16 @@ def observe(*, workspace: Path, kind: str | None = None, host: str | None = None
     local_host = _text(host, 80) or platform.node() or None
     sources: list[dict] = []
     errors: list[dict] = []
-    transaction, plan = _guard(sources, "ocean_install_state", "composition",
-                               lambda: _load_install(workspace, sources), ({}, {}))
+    transaction, plan, install, install_bytes = _guard(
+        sources, "ocean_install_state", "composition",
+        lambda: _load_install_snapshot(workspace, sources), ({}, {}, {}, b""),
+    )
+    install_binding = _bound_install(workspace, install, install_bytes)
     stamp = next((s["generated_at"] for s in sources if s["id"] == "ocean_install_state"), None)
     items: list[dict] = []
     if kind in (None, "module"):
-        items += _guard(sources, "ocean_install_state", "composition", lambda: _modules(transaction, workspace, stamp), [])
+        items += _guard(sources, "ocean_install_state", "composition",
+                        lambda: _modules(transaction, workspace, stamp, install_binding), [])
     if kind in (None, "bundle"):
         items += _guard(sources, "ocean_install_state", "composition", lambda: _bundles(transaction), [])
     if kind in (None, "stack"):
@@ -455,7 +521,7 @@ def observe(*, workspace: Path, kind: str | None = None, host: str | None = None
               "errors": errors, "truncated": truncated,
               "architecture": {"basis": "declared", "source_id": "none", "available": False, "areas": [], "edges": [],
                                "layers": [], "icons": {}, "ui": {}, "edges_note": None},
-              "origin": _origin(workspace)}
+              "origin": _origin(workspace, install, install_bytes)}
     counter = [0]
     result = _redact(result, counter)
     result["redactions"] = counter[0]

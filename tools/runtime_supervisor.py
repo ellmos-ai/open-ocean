@@ -23,8 +23,10 @@ from typing import Any
 
 try:  # run as a script (tools/ on sys.path) or imported as ``tools.runtime_supervisor``
     from tools import windows_job
+    from tools.install_binding import binding_for_supervisor
 except ImportError:  # pragma: no cover - script invocation
     import windows_job  # type: ignore[no-redef]
+    from install_binding import binding_for_supervisor  # type: ignore[no-redef]
 
 
 STATE_SCHEMA = "ellmos.open-ocean-runtime-state.v1"
@@ -525,6 +527,9 @@ def supervise(spec_path: Path) -> int:
                 "health_url": spec["health_url"],
                 "started_at": _now(),
             }
+            binding = binding_for_supervisor(spec, state_path.parent)
+            if binding is not None:
+                state["install_binding"] = binding
             _write_json_atomic(state_path, state)
             while not shutdown_requested and not getattr(server, "stop_requested", False):
                 group_empty = (

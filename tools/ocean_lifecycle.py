@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from tools.install_binding import binding_for_runtime, new_install_binding
 from tools.module_binding import bound_module_dir
 from tools.runtime_supervisor import _child_environment
 from tools.source_pins import DEFAULT_SOURCE_PINS
@@ -698,6 +699,28 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def _read_json_snapshot(path: Path) -> tuple[dict[str, Any], bytes]:
+    """Read JSON and the exact bytes that its consumers will bind to."""
+    for attempt in range(JSON_READ_ATTEMPTS):
+        try:
+            raw = path.read_bytes()
+            value = json.loads(raw.decode("utf-8"))
+            break
+        except PermissionError as exc:
+            if attempt == JSON_READ_ATTEMPTS - 1:
+                raise LifecycleError(
+                    f"Lokaler OCEAN-Status ist nicht lesbar: {path}: {exc}", exit_code=3
+                ) from exc
+            time.sleep(JSON_READ_RETRY_SECONDS)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise LifecycleError(
+                f"Lokaler OCEAN-Status ist nicht lesbar: {path}: {exc}", exit_code=3
+            ) from exc
+    if not isinstance(value, dict):
+        raise LifecycleError(f"Lokaler OCEAN-Status ist kein JSON-Objekt: {path}", exit_code=3)
+    return value, raw
+
+
 def _control_request(state: dict[str, Any], action: str, timeout: float = 2.0) -> dict[str, Any]:
     control = state.get("control") or {}
     host, port, token = control.get("host"), control.get("port"), control.get("token")
@@ -862,6 +885,7 @@ def start_runtime(
     host: str,
     port: int,
     startup_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+    install_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Spawn the supervisor under the workspace start lock (see ``_start_lock``)."""
     # A non-positive or non-finite startup_timeout (0, negative, NaN, +-inf)
@@ -887,6 +911,7 @@ def start_runtime(
             host=host,
             port=port,
             startup_timeout=startup_timeout,
+            install_binding=install_binding,
         )
 
 
@@ -928,6 +953,7 @@ def _start_runtime_locked(
     host: str,
     port: int,
     startup_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+    install_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     _assert_runtime_start_available(workspace, host=host, port=port)
     state_path = workspace / RUNTIME_STATE
@@ -942,6 +968,8 @@ def _start_runtime_locked(
         "state_path": str(state_path.resolve(strict=False)),
         "log_path": str((workspace / "logs" / "runtime.log").resolve(strict=False)),
     }
+    if install_binding is not None:
+        spec["install_binding"] = install_binding
     # The bearer token used to be written into the spec file too, but nothing
     # else ever reads it from there -- only the supervisor we are about to
     # spawn, and only once, right after start. Handing it over as an env var
@@ -1137,10 +1165,13 @@ def up_from_paths(
         "schema": "ellmos.open-ocean-install-state.v1",
         "recorded_at": _now(),
         "workspace": str(workspace.resolve(strict=False)),
+        "binding": new_install_binding(),
         "plan": plan,
         "projection": {"manifest": str(manifest_path), "lock": str(lock_path)},
     }
     _write_json_atomic(workspace / INSTALL_STATE, install)
+    install_bytes = (workspace / INSTALL_STATE).read_bytes()
+    runtime_binding = binding_for_runtime(install, install_bytes, workspace)
     if gui_archive:
         # Local host configuration, never part of the portable GUI distribution.
         plan_paths = {"bundles_root": str(bundles_root), "system_manifest": str(system_manifest),
@@ -1161,6 +1192,7 @@ def up_from_paths(
         host=host,
         port=port,
         startup_timeout=health_timeout,
+        install_binding=runtime_binding,
     )
     return {
         "schema": "ellmos.open-ocean-lifecycle-up.v1",
@@ -1184,7 +1216,8 @@ def start_installed_runtime(
     health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
 ) -> dict[str, Any]:
     """Start a verified installed snapshot without consulting live recipe authority."""
-    install = _read_json(workspace / INSTALL_STATE)
+    install_path = workspace / INSTALL_STATE
+    install, install_bytes = _read_json_snapshot(install_path)
     if install.get("schema") != "ellmos.open-ocean-install-state.v1":
         raise LifecycleError("Die Sandbox enthält keinen unterstützten OCEAN-Installationsstand.", exit_code=3)
     plan = install.get("plan") or {}
@@ -1237,6 +1270,7 @@ def start_installed_runtime(
         host=selected_host,
         port=selected_port,
         startup_timeout=health_timeout,
+        install_binding=binding_for_runtime(install, install_bytes, workspace),
     )
     return {
         "schema": "ellmos.open-ocean-lifecycle-start.v1",

@@ -485,6 +485,129 @@ def _ellmos_core_runtime_spec(
     }
 
 
+def _bach_runtime_spec(
+    provider: RuntimeProvider,
+    components: list[dict[str, Any]],
+    workspace: Path,
+    manifest_path: Path,
+    host: str,
+    port: int,
+) -> dict[str, Any]:
+    """Build the explicit BACH GUI-server adapter for a workspace-local runtime."""
+    if provider.id != "bach" or provider.entrypoints.get("service") not in {
+        "gui.server", "python -m gui.server",
+    }:
+        raise LifecycleError(
+            "Der BACH-Laufzeitanbieter muss `bach` sein und den Service `gui.server` deklarieren."
+        )
+    if host != "127.0.0.1":
+        raise LifecycleError("Der BACH-OCEAN-Adapter bindet ausschließlich an 127.0.0.1.")
+    provider_components = [item for item in components if item.get("ref") == "module:bach"]
+    if len(provider_components) != 1:
+        raise LifecycleError("Der BACH-Laufzeitanbieter ist nicht eindeutig an die Komposition gebunden.")
+    try:
+        bound_provider = bound_module_dir(provider_components[0], "bach", workspace / "modules")
+    except ValueError as exc:
+        raise LifecycleError("Der BACH-Laufzeitanbieter liegt nicht gebunden im Workspace.") from exc
+    if bound_provider != provider.local_path:
+        raise LifecycleError("Der BACH-Laufzeitpfad weicht vom gebundenen Modulpfad ab.")
+    system_root = bound_provider / "system"
+    server_module = system_root / "gui" / "server.py"
+    if not server_module.is_file():
+        raise LifecycleError(f"BACH-GUI-Service fehlt unter {server_module}.")
+
+    gui_components = [
+        item for item in components
+        if item.get("kind") == "module"
+        and item.get("status") == "resolved"
+        and "shared-gui.host" in ((item.get("detail") or {}).get("provides") or [])
+    ]
+    if len(gui_components) != 1:
+        raise LifecycleError("BACH benötigt genau eine deklarierte gemeinsame GUI-Installation.")
+    gui_detail = gui_components[0].get("detail") or {}
+    try:
+        if gui_components[0].get("ref") != "module:ellmos-system-gui":
+            raise ValueError("unexpected shared GUI module ref")
+        gui_root = bound_module_dir(gui_components[0], "ellmos-system-gui", workspace / "modules")
+        if str(gui_root) != gui_detail.get("local_path"):
+            raise ValueError("shared GUI path does not match composition binding")
+        verified_gui = verify_installed_gui(
+            gui_root,
+            gui_detail["source_commit"],
+            gui_detail["archive_sha256"],
+        )
+    except (GuiReleaseError, KeyError, TypeError, ValueError) as exc:
+        raise LifecycleError("Die gemeinsame GUI-Installation ist nicht verifizierbar.") from exc
+    if not verified_gui.installed_verified or not (gui_root / "dist").is_dir():
+        raise LifecycleError("Die verifizierte gemeinsame GUI-Distribution fehlt.")
+
+    state_root = (workspace / "state").resolve(strict=False)
+    home_root = state_root / "home"
+    local_root = state_root / "local"
+    data_root = state_root / "data"
+    catalog_root = data_root / "catalog"
+    for path in (
+        home_root, local_root, data_root, data_root / "backups", catalog_root,
+        catalog_root / "skills" / "registry", catalog_root / "githubbot", catalog_root / "sync",
+        state_root / "onedrive-empty",
+    ):
+        path.mkdir(parents=True, exist_ok=True)
+    runtime_env = {
+        # BACH has several legacy Path.home() consumers. Pin all user-state
+        # roots into this composition so the adapter cannot fall back to the
+        # operator's home or OneDrive configuration.
+        "HOME": str(home_root),
+        "USERPROFILE": str(home_root),
+        "HOMEDRIVE": str(home_root.drive),
+        "HOMEPATH": str(home_root)[len(home_root.drive):],
+        "APPDATA": str(home_root / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(home_root / "AppData" / "Local"),
+        "XDG_CONFIG_HOME": str(home_root / ".config"),
+        "XDG_DATA_HOME": str(home_root / ".local" / "share"),
+        "XDG_CACHE_HOME": str(home_root / ".cache"),
+        "OneDrive": str(state_root / "onedrive-empty"),
+        "PYTHONPATH": str(system_root.resolve(strict=False)),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
+        "BACH_DB": str((data_root / "bach.db").resolve(strict=False)),
+        "BACH_LOCAL_DIR": str(local_root),
+        "BACH_BACKUPS_DIR": str(data_root / "backups"),
+        "BACH_SLOTS_CONFIG_PATH": str(data_root / "slots_config.json"),
+        "BACH_CATALOG_AI_ROOT": str(catalog_root),
+        "BACH_CATALOG_SKILLS_REGISTRY": str(catalog_root / "skills" / "registry" / "components.json"),
+        "BACH_CATALOG_GITHUBBOT_CONFIG": str(catalog_root / "githubbot" / "config"),
+        "BACH_CATALOG_SYNC_ROOT": str(catalog_root / "sync"),
+        "BACH_ALLOW_ONEDRIVE_DB_FALLBACK": "0",
+        "BACH_IDLE_WORKER": "0",
+        "ELLMOS_SYSTEM_GUI_DIST": str((gui_root / "dist").resolve(strict=False)),
+    }
+    base_url = f"http://127.0.0.1:{port}"
+    return {
+        "runtime_id": provider.id,
+        "command": [sys.executable, "-m", "gui.server", "--host", host, "--port", str(port)],
+        "cwd": str(workspace.resolve(strict=False)),
+        "env": runtime_env,
+        "bind": {"host": host, "port": port},
+        "runtime_url": base_url,
+        "health_url": f"{base_url}/api/health",
+    }
+
+
+def _runtime_spec_for_provider(
+    provider: RuntimeProvider,
+    components: list[dict[str, Any]],
+    workspace: Path,
+    manifest_path: Path,
+    host: str,
+    port: int,
+) -> dict[str, Any]:
+    if provider.id == "ellmos-core":
+        return _ellmos_core_runtime_spec(provider, components, workspace, manifest_path, host, port)
+    if provider.id == "bach":
+        return _bach_runtime_spec(provider, components, workspace, manifest_path, host, port)
+    raise LifecycleError(f"Für runtime.host {provider.id!r} ist noch kein OCEAN-Laufzeitadapter registriert.")
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     for attempt in range(JSON_READ_ATTEMPTS):
         try:
@@ -741,7 +864,7 @@ def _start_runtime_locked(
     _assert_runtime_start_available(workspace, host=host, port=port)
     state_path = workspace / RUNTIME_STATE
 
-    launch = _ellmos_core_runtime_spec(provider, components, workspace, manifest_path, host, port)
+    launch = _runtime_spec_for_provider(provider, components, workspace, manifest_path, host, port)
     token = secrets.token_urlsafe(32)
     spec = {
         "schema": "ellmos.open-ocean-runtime-spec.v1",
@@ -1003,8 +1126,9 @@ def start_installed_runtime(
 
     previous_spec = _read_json(workspace / RUNTIME_SPEC)
     previous_env = previous_spec.get("env") or {}
-    selected_host = host or str(previous_env.get("ELLMOS_CORE_HOST") or "127.0.0.1")
-    raw_port = port if port is not None else previous_env.get("ELLMOS_CORE_PORT")
+    bind = previous_spec.get("bind") if isinstance(previous_spec.get("bind"), dict) else {}
+    selected_host = host or str(bind.get("host") or previous_env.get("ELLMOS_CORE_HOST") or "127.0.0.1")
+    raw_port = port if port is not None else (bind.get("port") or previous_env.get("ELLMOS_CORE_PORT"))
     try:
         selected_port = int(raw_port)
     except (TypeError, ValueError) as exc:

@@ -664,6 +664,7 @@ def _bach_runtime_spec(
         raise LifecycleError("Der BACH-Provider-Pin ist lokal nicht mehr verifizierbar.") from exc
     if proof != binding.get("verification") or binding.get("provider_verified") is not True:
         raise LifecycleError("Der BACH-Provider stimmt nicht mit seinem gespeicherten Verifikationsbeleg überein.")
+    with_control = "bach.control.local" in (proof.get("verified_provides") or [])
     system_root = bound_provider / "system"
     server_module = system_root / "gui" / "server.py"
     if not server_module.is_file():
@@ -836,11 +837,14 @@ def _bach_runtime_spec(
             'runpy.run_module("gui.server", run_name="__main__", alter_sys=True)',
             str(system_root),
         ]
+    command = [str(python_executable), *service, "--host", host, "--port", str(port)]
+    if with_control:
+        command.append("--with-control")
     base_url = f"http://127.0.0.1:{port}"
     return {
         "runtime_id": provider.id,
         "inherit_env": False,
-        "command": [str(python_executable), *service, "--host", host, "--port", str(port)],
+        "command": command,
         "cwd": str(workspace.resolve(strict=False)),
         "env": runtime_env,
         "bind": {"host": host, "port": port},

@@ -110,11 +110,21 @@ a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
     return provider, components, gui_root
 
 
+@pytest.mark.parametrize("with_control", [False, True])
 @pytest.mark.parametrize(("linked_python", "isolated"), [(False, False), (True, False), (False, True)])
-def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path, monkeypatch, linked_python, isolated):
+def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
+    tmp_path, monkeypatch, linked_python, isolated, with_control,
+):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider, components, gui_root = _components(workspace)
+    if with_control:
+        binding = components[0]["detail"]["binding"]
+        binding["required_provides"].append("bach.control.local")
+        binding["verification"]["verified_provides"].append("bach.control.local")
+    else:
+        # A catalog claim alone cannot enable a runtime feature on an older pin.
+        components[0]["detail"]["provides"].append("bach.control.local")
     calls = []
     python_executable = Path(sys.executable)
     if linked_python:
@@ -141,7 +151,10 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
     assert calls == [(gui_root, "a" * 40, "b" * 64)]
     assert spec["runtime_id"] == "bach"
     assert spec["command"][0] == str(python_executable)
-    assert spec["command"][-4:] == ["--host", "127.0.0.1", "--port", "8123"]
+    expected_args = ["--host", "127.0.0.1", "--port", "8123"]
+    if with_control:
+        expected_args.append("--with-control")
+    assert spec["command"][-len(expected_args):] == expected_args
     if isolated:
         assert spec["command"][1] == "-c"
         assert 'runpy.run_module("gui.server"' in spec["command"][2]

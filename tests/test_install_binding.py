@@ -117,10 +117,12 @@ def test_up_writer_persists_binding_and_passes_exact_receipt_hash_to_runtime(tmp
 
     monkeypatch.setattr(lifecycle, "start_runtime", fake_start)
     workspace = tmp_path / "ws"
+    modules_catalog = tmp_path / "modules.json"
+    modules_catalog.write_text('{"modules": []}', encoding="utf-8")
     lifecycle.up_from_paths(
         bundles_root=tmp_path,
         system_manifest=tmp_path / "system.json",
-        modules_catalog=tmp_path / "modules.json",
+        modules_catalog=modules_catalog,
         skills_registry=tmp_path / "skills.json",
         workspace=workspace,
         host="127.0.0.1",
@@ -173,6 +175,8 @@ def test_initial_launch_failure_can_resume_the_same_bound_install(tmp_path, monk
     monkeypatch.setattr(lifecycle, "_assert_runtime_start_available", lambda *args, **kwargs: None)
     workspace = tmp_path / "ws"
     workspace.mkdir()
+    modules_catalog = tmp_path / "modules.json"
+    modules_catalog.write_text('{"modules": []}', encoding="utf-8")
     manifest = workspace / "sovereign.manifest.json"
     manifest.write_text("{}", encoding="utf-8")
     transaction = {"components": []}
@@ -198,7 +202,7 @@ def test_initial_launch_failure_can_resume_the_same_bound_install(tmp_path, monk
         lifecycle.up_from_paths(
             bundles_root=tmp_path,
             system_manifest=tmp_path / "system.json",
-            modules_catalog=tmp_path / "modules.json",
+            modules_catalog=modules_catalog,
             skills_registry=tmp_path / "skills.json",
             workspace=workspace,
             host="127.0.0.1",
@@ -207,6 +211,7 @@ def test_initial_launch_failure_can_resume_the_same_bound_install(tmp_path, monk
 
     receipt = workspace / lifecycle.INSTALL_STATE
     original = receipt.read_bytes()
+    assert (workspace / "state/data/catalog/.MODULES/modules.catalog.json").is_file()
     assert not (workspace / lifecycle.RUNTIME_SPEC).exists()
     assert lifecycle.status_for_workspace(workspace)["runtime"]["control"] == "stopped"
     started = lifecycle.start_installed_runtime(workspace)

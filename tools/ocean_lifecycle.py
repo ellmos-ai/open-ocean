@@ -36,6 +36,12 @@ from tools.fetch_place import FetchError, verify_bound_provider
 from tools.runtime_supervisor import _child_environment
 from tools.source_pins import DEFAULT_SOURCE_PINS
 from tools.gui_release import GuiReleaseError, verify_installed_gui
+from tools.bach_catalog_handoff import (
+    CatalogHandoffError,
+    capture_selected_catalog,
+    public_catalog_snapshot,
+    transaction_catalog_bytes,
+)
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -788,6 +794,7 @@ def _bach_runtime_spec(
         "BACH_BACKUPS_DIR": str(data_root / "backups"),
         "BACH_SLOTS_CONFIG_PATH": str(data_root / "slots_config.json"),
         "BACH_CATALOG_AI_ROOT": str(catalog_root),
+        "BACH_OCEAN_INSTALL_WORKSPACE": str(workspace_root),
         "BACH_CATALOG_SKILLS_REGISTRY": str(catalog_root / "skills" / "registry" / "components.json"),
         "BACH_CATALOG_GITHUBBOT_CONFIG": str(catalog_root / "githubbot" / "config"),
         "BACH_CATALOG_SYNC_ROOT": str(catalog_root / "sync"),
@@ -960,6 +967,61 @@ def _workspace_owned_path(workspace_root: Path, path: Path, label: str) -> Path:
     if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
         raise LifecycleError(f"Der BACH-Pfad für {label} enthält einen Link oder eine Umleitung.")
     return resolved
+
+
+def _publish_bach_module_catalog(workspace: Path, catalog: dict[str, Any]) -> Path:
+    """Atomically publish the selected public catalog inside BACH's workspace root."""
+    workspace_path = Path(workspace)
+    if not workspace_path.is_absolute():
+        workspace_path = TOOLS_DIR.parent / workspace_path
+    try:
+        workspace_root = workspace_path.resolve(strict=True)
+    except OSError as exc:
+        raise LifecycleError("Der ausdrücklich angegebene OCEAN-Workspace fehlt.") from exc
+    if not workspace_root.is_dir():
+        raise LifecycleError("Der ausdrücklich angegebene OCEAN-Workspace ist kein Verzeichnis.")
+    state_root = _workspace_owned_path(workspace_root, workspace_root / "state", "BACH state")
+    catalog_root = _workspace_owned_path(workspace_root, state_root / "data" / "catalog", "BACH catalog")
+    module_root = _workspace_owned_path(workspace_root, catalog_root / ".MODULES", "BACH module catalog")
+    module_root.mkdir(parents=True, exist_ok=True)
+    _workspace_owned_path(workspace_root, module_root, "BACH module catalog")
+    destination = _workspace_owned_path(
+        workspace_root, module_root / "modules.catalog.json", "BACH module catalog file",
+    )
+    _write_json_atomic(destination, catalog)
+    _workspace_owned_path(workspace_root, destination, "BACH module catalog file")
+    return destination
+
+
+def _run_transaction_with_catalog_capture(
+    *,
+    modules_catalog: Path,
+    transaction_options: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Resolve from one captured catalog snapshot and return its source data and digest."""
+    selected_path = Path(modules_catalog)
+    if not selected_path.is_absolute():
+        # run_transaction executes the CLI from the Open Ocean project root.
+        selected_path = TOOLS_DIR.parent / selected_path
+    try:
+        _raw, parsed, source_digest = capture_selected_catalog(selected_path)
+        staged_bytes = transaction_catalog_bytes(parsed, selected_path)
+    except CatalogHandoffError as exc:
+        raise LifecycleError(f"Der ausgewählte Modulkatalog ist nicht sicher übergebbar: {exc}") from exc
+
+    # Keep the transaction's existing no-workspace-writes guarantee for a failed preflight.
+    try:
+        with tempfile.TemporaryDirectory(prefix=".ocean-catalog-capture-") as temporary_dir:
+            transaction_catalog = Path(temporary_dir) / "modules.catalog.json"
+            transaction_catalog.write_bytes(staged_bytes)
+            transaction = run_transaction(
+                **{**transaction_options, "modules_catalog": transaction_catalog},
+            )
+            if transaction_catalog.read_bytes() != staged_bytes:
+                raise LifecycleError("Die erfasste Modulkatalog-Kopie änderte sich während der Transaktion.")
+    except OSError as exc:
+        raise LifecycleError("Die erfasste Modulkatalog-Kopie konnte nicht verarbeitet werden.") from exc
+    return transaction, parsed, source_digest
 
 
 def _validate_bach_dependencies(python_executable: Path, workspace: Path, runtime_env: dict[str, str]) -> None:
@@ -1472,16 +1534,20 @@ def up_from_paths(
     if lock_cache is not None and gui_archive is None:
         raise LifecycleError("Lock-Cache-Bindung benötigt ein gemeinsames GUI-Release.", exit_code=3)
     _assert_runtime_start_available(workspace, host=host, port=port)
-    transaction = run_transaction(
-        bundles_root=bundles_root,
-        system_manifest=system_manifest,
+    transaction, selected_catalog, selected_catalog_sha256 = _run_transaction_with_catalog_capture(
         modules_catalog=modules_catalog,
-        skills_registry=skills_registry,
-        workspace=workspace,
-        component_bindings=component_bindings,
-        source_pins=source_pins,
-        apply=True,
-        gui_archive=gui_archive, gui_source_commit=gui_source_commit, gui_archive_sha256=gui_archive_sha256,
+        transaction_options={
+            "bundles_root": bundles_root,
+            "system_manifest": system_manifest,
+            "skills_registry": skills_registry,
+            "workspace": workspace,
+            "component_bindings": component_bindings,
+            "source_pins": source_pins,
+            "apply": True,
+            "gui_archive": gui_archive,
+            "gui_source_commit": gui_source_commit,
+            "gui_archive_sha256": gui_archive_sha256,
+        },
     )
     plan = lifecycle_plan(transaction)
     provider = select_runtime_provider(transaction["components"])
@@ -1510,6 +1576,12 @@ def up_from_paths(
         )
         _write_json_private(workspace / "ocean.gui-bridge.json", bridge_config)
     _assert_composition_complete(plan, workspace)
+    if provider.id == "bach":
+        try:
+            public_catalog = public_catalog_snapshot(selected_catalog, selected_catalog_sha256)
+        except CatalogHandoffError as exc:
+            raise LifecycleError(f"Der ausgewählte Modulkatalog ist nicht sicher übergebbar: {exc}") from exc
+        _publish_bach_module_catalog(workspace, public_catalog)
     runtime_state = start_runtime(
         provider,
         transaction["components"],

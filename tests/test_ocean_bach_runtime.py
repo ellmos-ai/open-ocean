@@ -145,6 +145,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path,
     assert spec["env"]["BACH_ALLOW_ONEDRIVE_DB_FALLBACK"] == "0"
     assert spec["env"]["BACH_CONTROL_HOST"] == "127.0.0.1"
     assert spec["env"]["BACH_CONTROL_PORT"] == "0"
+    assert spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
     assert spec["inherit_env"] is False
     assert spec["env"]["ELLMOS_SYSTEM_GUI_DIST"] == str((gui_root / "dist").resolve())
     assert str(Path.home() / "OneDrive").casefold() not in json.dumps(spec).casefold()
@@ -502,6 +503,23 @@ def test_missing_bach_web_dependencies_fail_before_runtime_launch(tmp_path):
 def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    modules_catalog = workspace / "modules.json"
+    modules_catalog.write_text(json.dumps({"modules": [
+        {
+            "id": "bach", "display_name": "BACH", "description": "Public BACH",
+            "version": "1.0", "category": "infrastructure", "status": "active",
+            "visibility": "public", "commit_sha": "c" * 40,
+            "source_of_truth": {
+                "repository": "file:///C:/Users/User/AppData/Local/Temp/private-mirror/bach.git",
+            },
+            "provides": ["runtime.host"],
+        },
+        {
+            "id": "private-helper", "display_name": "Private Helper",
+            "visibility": "private", "commit_sha": "d" * 40,
+            "source_of_truth": {"repository": "https://github.com/acme/private.git"},
+        },
+    ]}), encoding="utf-8")
     _provider, components, _gui_root = _components(workspace)
     monkeypatch.setattr(lifecycle, "verify_installed_gui", lambda *_: SimpleNamespace(installed_verified=True))
     monkeypatch.setattr(lifecycle, "verify_bound_provider", lambda path, binding: binding["verification"])
@@ -521,7 +539,7 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
     up = up_from_paths(
         bundles_root=workspace / "bundles",
         system_manifest=workspace / "system.json",
-        modules_catalog=workspace / "modules.json",
+        modules_catalog=modules_catalog,
         skills_registry=workspace / "skills.json",
         workspace=workspace,
         host="127.0.0.1",
@@ -534,17 +552,80 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         assert up["runtime"]["status"] == "running"
         assert spec["bind"] == {"host": "127.0.0.1", "port": port}
         assert Path(spec["env"]["BACH_DB"]).is_relative_to(workspace / "state")
+        snapshot_path = (workspace / "state" / "data" / "catalog" / ".MODULES" / "modules.catalog.json")
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        assert [row["id"] for row in snapshot["modules"]] == ["bach"]
+        assert snapshot["modules"][0]["commit_sha"] == "c" * 40
+        assert "source_of_truth" not in snapshot["modules"][0]
+        assert "private-mirror" not in snapshot_path.read_text(encoding="utf-8")
         assert status_for_workspace(workspace)["runtime"]["health"] == "ok"
         time.sleep(0.1)
         down = down_for_workspace(workspace)
         assert down["stopped"] is True
         assert json.loads((workspace / "ocean.runtime.json").read_text(encoding="utf-8"))["status"] == "stopped"
+        modules_catalog.unlink()
         restarted = start_installed_runtime(workspace, health_timeout=10)
         assert restarted["runtime"]["id"] == "bach"
         assert restarted["runtime"]["status"] == "running"
         assert restarted["runtime"]["url"] == f"http://127.0.0.1:{port}"
+        assert snapshot_path.is_file()
+        restarted_spec = json.loads((workspace / "ocean.runtime-spec.json").read_text(encoding="utf-8"))
+        assert restarted_spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
     finally:
         try:
             down_for_workspace(workspace)
         except LifecycleError:
             pass
+
+
+def test_incomplete_plan_does_not_replace_existing_bach_catalog_snapshot(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    modules_catalog = workspace / "modules.json"
+    modules_catalog.write_text(json.dumps({"modules": [{
+        "id": "bach", "visibility": "public", "commit_sha": "c" * 40,
+        "source_of_truth": {"repository": "https://github.com/acme/bach.git"},
+    }]}), encoding="utf-8")
+    provider, components, _gui_root = _components(workspace)
+    transaction = {
+        "composition": {"id": "incomplete-bach", "mode": "test", "schema": "fixture"},
+        "components": components,
+        "fetch": [],
+    }
+    snapshot_path = workspace / "state" / "data" / "catalog" / ".MODULES" / "modules.catalog.json"
+    snapshot_path.parent.mkdir(parents=True)
+    snapshot_path.write_text('{"schema":"prior","modules":[]}\n', encoding="utf-8")
+    previous_snapshot = snapshot_path.read_bytes()
+    port_sock = socket.socket()
+    port_sock.bind(("127.0.0.1", 0))
+    port = port_sock.getsockname()[1]
+    port_sock.close()
+    published = []
+
+    monkeypatch.setattr(lifecycle, "run_transaction", lambda **_kwargs: transaction)
+    monkeypatch.setattr(lifecycle, "select_runtime_provider", lambda _components: provider)
+    monkeypatch.setattr(
+        lifecycle,
+        "lifecycle_plan",
+        lambda _transaction: {"composition": {"id": "incomplete-bach"},
+                              "readiness": {"required_components_missing": ["module:missing"]}},
+    )
+    monkeypatch.setattr(
+        lifecycle,
+        "write_runtime_projection",
+        lambda _workspace, _transaction: (workspace / "manifest.json", workspace / "lock.json"),
+    )
+    monkeypatch.setattr(lifecycle, "_publish_bach_module_catalog", lambda *_args: published.append(True))
+
+    with pytest.raises(LifecycleError, match="Komposition unvollständig"):
+        up_from_paths(
+            bundles_root=workspace / "bundles",
+            system_manifest=workspace / "system.json",
+            modules_catalog=modules_catalog,
+            skills_registry=workspace / "skills.json",
+            workspace=workspace,
+            host="127.0.0.1",
+            port=port,
+        )
+    assert not published
+    assert snapshot_path.read_bytes() == previous_snapshot

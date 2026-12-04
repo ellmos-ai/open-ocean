@@ -596,7 +596,19 @@ def plan_and_fetch(
         if comp.kind != "module":
             continue
         binding = comp.detail.get("binding")
-        if "runtime.host" in (comp.detail.get("provides") or []) and not isinstance(binding, dict):
+        # Already resolved ellmos-core fixtures and installations use their existing local adapter.
+        local_ellmos_core = (
+            comp.ref == "module:ellmos-core"
+            and comp.detail.get("catalog_id") == "ellmos-core"
+            and comp.detail.get("package") == "ellmos-core"
+            and comp.status == "resolved"
+            and comp.detail.get("present_locally") is True
+        )
+        if (
+            "runtime.host" in (comp.detail.get("provides") or [])
+            and not isinstance(binding, dict)
+            and not local_ellmos_core
+        ):
             outcomes.append(FetchOutcome(
                 comp.ref,
                 "runtime-provider-requires-binding",

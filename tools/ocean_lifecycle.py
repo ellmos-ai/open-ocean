@@ -805,7 +805,11 @@ def _bach_runtime_spec(
         "BACH_CONTROL_ALLOW_REMOTE": "0",
         "ELLMOS_SYSTEM_GUI_DIST": str((gui_root / "dist").resolve(strict=False)),
     }
-    python_executable = Path(sys.executable).resolve(strict=True)
+    # POSIX virtual environments use a symlink beside pyvenv.cfg. Executing
+    # the link target directly loses the environment and its dependencies.
+    python_executable = Path(sys.executable).absolute()
+    if not python_executable.is_file():
+        raise LifecycleError("Der deklarierte BACH-Python-Interpreter ist keine erreichbare Datei.")
     _validate_bach_dependencies(python_executable, workspace, runtime_env)
     for path in (
         home_root, local_root, data_root, data_root / "backups", catalog_root,

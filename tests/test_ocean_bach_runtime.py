@@ -110,11 +110,19 @@ a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
     return provider, components, gui_root
 
 
-def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path, monkeypatch):
+@pytest.mark.parametrize("linked_python", [False, True])
+def test_bach_adapter_requires_declared_server_and_verified_shared_gui(tmp_path, monkeypatch, linked_python):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     provider, components, gui_root = _components(workspace)
     calls = []
+    if linked_python:
+        link = tmp_path / "venv-python"
+        try:
+            link.symlink_to(Path(sys.executable))
+        except OSError:
+            pytest.skip("symbolic links are unavailable in this test workspace")
+        monkeypatch.setattr(lifecycle.sys, "executable", str(link))
 
     def verify(path, commit, digest):
         calls.append((path, commit, digest))

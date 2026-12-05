@@ -566,7 +566,9 @@ def test_up_status_down_runs_one_real_sandboxed_runtime_round_trip(tmp_path):
         install_bytes = install_path.read_bytes()
         install = json.loads(install_bytes)
         generation = install["binding"]["generation_id"]
-        assert install["binding"]["host_id"] == platform.node()
+        # The binding drops the macOS mDNS suffix ("<LocalHostName>.local"), see validated_host_id.
+        node = platform.node()
+        assert install["binding"]["host_id"] == (node[:-len(".local")] if node.lower().endswith(".local") else node)
         installed = observe_catalog(workspace=fixture["workspace"], kind="module")
         assert any(item["id"] == "ellmos-core" and item["measured"]["installed"] is True
                    for item in installed["items"])

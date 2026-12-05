@@ -899,6 +899,12 @@ def _bach_runtime_spec(
         raise LifecycleError("BACH benötigt einen vorhandenen Workspace.") from exc
     if not workspace_root.is_dir():
         raise LifecycleError("BACH benötigt einen vorhandenen Workspace-Ordner.")
+    # Activated OCEAN skills are workspace-owned sources. Keep the existing
+    # BACH user-skill root (under isolated HOME) and add only this canonical,
+    # non-redirected workspace directory as a read source.
+    workspace_skills_root = _workspace_owned_path(
+        workspace_root, workspace_root / "skills", "BACH workspace skills",
+    )
     import_roots = _bach_import_roots(system_root, workspace_root, components, fetch_receipts)
     lock_scanner = _bach_lock_scanner_path(workspace_root, components, fetch_receipts)
     state_root = workspace_root / "state"
@@ -971,6 +977,7 @@ def _bach_runtime_spec(
         "BACH_BACKUPS_DIR": str(data_root / "backups"),
         "BACH_SLOTS_CONFIG_PATH": str(data_root / "slots_config.json"),
         "BACH_CATALOG_AI_ROOT": str(catalog_root),
+        "BACH_SKILLS_ROOTS": json.dumps([str(workspace_skills_root)]),
         "BACH_OCEAN_INSTALL_WORKSPACE": str(workspace_root),
         "BACH_OCEAN_CODE_ROOT": str(Path(__file__).resolve().parents[1]),
         "BACH_CATALOG_SKILLS_REGISTRY": str(catalog_root / "skills" / "registry" / "components.json"),

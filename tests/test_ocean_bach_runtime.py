@@ -210,6 +210,9 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     assert spec["env"]["BACH_CONTROL_HOST"] == "127.0.0.1"
     assert spec["env"]["BACH_CONTROL_PORT"] == "0"
     assert spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
+    assert json.loads(spec["env"]["BACH_SKILLS_ROOTS"]) == [str((workspace / "skills").resolve())]
+    assert Path(spec["env"]["HOME"]) == (workspace / "state" / "home").resolve()
+    assert "BACH_USER_SKILLS_ROOT" not in spec["env"]
     assert spec["env"]["BACH_OCEAN_CODE_ROOT"] == str(Path(lifecycle.__file__).resolve().parents[1])
     assert spec["inherit_env"] is False
     assert spec["env"]["ELLMOS_SYSTEM_GUI_DIST"] == str((gui_root / "dist").resolve())
@@ -217,6 +220,27 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     assert "BACH_LOCK_ROOTS_FILE" not in spec["env"]
     assert not (workspace / "state" / "runtime" / "lock-roots.json").exists()
     assert str(Path.home() / "OneDrive").casefold() not in json.dumps(spec).casefold()
+
+    # The additional source is limited to the canonical workspace path; a
+    # symlink or other redirection must fail closed during runtime setup.
+    skills_path = workspace.resolve() / "skills"
+    redirected = tmp_path / "redirected-skills"
+    redirected.mkdir()
+    resolve = Path.resolve
+
+    def redirect_skills(path, *, strict=False):
+        if path == skills_path:
+            return redirected
+        return resolve(path, strict=strict)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "resolve", redirect_skills)
+        with pytest.raises(LifecycleError, match="BACH workspace skills"):
+            _bach_runtime_spec(
+                provider, components, workspace, workspace / "manifest.json", "127.0.0.1", 8123,
+                fetch_receipts=fetch_receipts,
+            )
+
     plan = lifecycle_plan({"components": components, "composition": {"id": "fixture-bach"}})
     assert plan["runtime"]["id"] == "bach"
     assert plan["readiness"]["runtime_host"] is True

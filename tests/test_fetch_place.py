@@ -369,7 +369,7 @@ class FetchModuleAtShaRealGitTests(unittest.TestCase):
         workspace = self.root / "workspace"
         dest = workspace / "modules" / "system-explorer"
         fetch_module_at_sha(str(self.origin), self.sha, dest, dry_run=False)
-        git_dir = dest / ".git"
+        git_dir = dest.resolve() / ".git"  # verifier inspects the resolved checkout (macOS: /var -> /private/var)
         outside_git_dir = self.root / "foreign" / ".git"
         original_resolve = Path.resolve
 

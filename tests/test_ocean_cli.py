@@ -919,6 +919,7 @@ def test_start_recovers_an_installed_runtime_from_stale_running_state(tmp_path):
             "id": "ellmos-core",
             "status": "running",
             "url": f"http://127.0.0.1:{port}",
+            "instance_id": json.loads(state_path.read_text(encoding="utf-8"))["instance_id"],
             "health": "ok",
         }
         status = _run_ocean("status", "--workspace", str(fixture["workspace"]), "--json")

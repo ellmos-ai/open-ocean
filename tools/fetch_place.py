@@ -777,9 +777,10 @@ def plan_and_fetch(
                 },
             ))
             continue
-        dest = dest_root / catalog_id
         workspace_root = Path(workspace).resolve(strict=False)
         modules_root = workspace_root / "modules"
+        # Cleanup and proof compare against the resolved workspace; a symlinked workspace (macOS /var) must match.
+        dest = modules_root / catalog_id
         if modules_root.resolve(strict=False) != modules_root:
             outcomes.append(FetchOutcome(comp.ref, "failed", {"reason": "workspace modules path is redirected"}))
             continue

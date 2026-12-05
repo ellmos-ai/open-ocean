@@ -111,10 +111,57 @@ a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
     return provider, components, gui_root
 
 
+@pytest.mark.parametrize("failure", ["lookup", "relative-home", "uid-mismatch", "redirected-home", "redirected-gate", "file-gate"])
+def test_bach_mac_host_inference_path_fails_closed(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(lifecycle.sys, "platform", "darwin")
+    monkeypatch.setattr(lifecycle.os, "getuid", lambda: 501, raising=False)
+    home = tmp_path / "effective-home"
+    home.mkdir()
+    uid = 501
+    pw_dir = str(home)
+    if failure == "lookup":
+        def getpwuid(_):
+            raise KeyError("missing-account")
+    elif failure == "relative-home":
+        def getpwuid(_):
+            return SimpleNamespace(pw_uid=uid, pw_dir="relative/home")
+    elif failure == "uid-mismatch":
+        def getpwuid(_):
+            return SimpleNamespace(pw_uid=uid + 1, pw_dir=pw_dir)
+    elif failure == "redirected-home":
+        redirect = tmp_path / "home-redirect"
+        try:
+            redirect.symlink_to(home, target_is_directory=True)
+        except OSError:
+            pytest.skip("symbolic links are unavailable in this test workspace")
+        def getpwuid(_):
+            return SimpleNamespace(pw_uid=uid, pw_dir=str(redirect))
+    elif failure == "redirected-gate":
+        outside = tmp_path / "outside-bach-state"
+        outside.mkdir()
+        (home / ".bach").symlink_to(outside, target_is_directory=True)
+        def getpwuid(_):
+            return SimpleNamespace(pw_uid=uid, pw_dir=pw_dir)
+    else:
+        (home / ".bach").write_text("not a directory", encoding="utf-8")
+        def getpwuid(_):
+            return SimpleNamespace(pw_uid=uid, pw_dir=pw_dir)
+    monkeypatch.setattr(lifecycle, "pwd", SimpleNamespace(getpwuid=getpwuid))
+    with pytest.raises(LifecycleError, match="macOS-Hostpfad.*nicht sicher ermittelbar"):
+        lifecycle._bach_host_inference_dir()
+
+
+def test_bach_non_macos_host_inference_path_is_unset(monkeypatch):
+    monkeypatch.setattr(lifecycle.sys, "platform", "win32")
+    monkeypatch.setattr(lifecycle, "pwd", None)
+    assert lifecycle._bach_host_inference_dir() is None
+
+
+@pytest.mark.parametrize("host_platform", ["win32", "darwin"])
 @pytest.mark.parametrize("with_control", [False, True])
 @pytest.mark.parametrize(("linked_python", "isolated"), [(False, False), (True, False), (False, True)])
 def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
-    tmp_path, monkeypatch, linked_python, isolated, with_control,
+    tmp_path, monkeypatch, linked_python, isolated, with_control, host_platform,
 ):
     # The generated child contract must remain isolated even when the Ocean
     # process itself has a different BACH role in its ambient environment.
@@ -122,6 +169,13 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     monkeypatch.setenv("BACH_OCEAN_CODE_ROOT", "untrusted-ambient-ocean-root")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    host_home = tmp_path / "effective-account-home"
+    if host_platform == "darwin":
+        host_home.mkdir()
+        monkeypatch.setattr(lifecycle, "pwd", SimpleNamespace(
+            getpwuid=lambda uid: SimpleNamespace(pw_uid=uid, pw_dir=str(host_home)),
+        ))
+        monkeypatch.setattr(lifecycle.os, "getuid", lambda: 501, raising=False)
     provider, components, gui_root = _components(workspace)
     import_roots = [str((workspace / "modules" / "bach" / "system").resolve())]
     fetch_receipts = []
@@ -162,7 +216,7 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
             pytest.skip("symbolic links are unavailable in this test workspace")
         python_executable = link
     monkeypatch.setattr(lifecycle, "sys", SimpleNamespace(
-        executable=str(python_executable), flags=SimpleNamespace(isolated=isolated),
+        executable=str(python_executable), flags=SimpleNamespace(isolated=isolated), platform=host_platform,
     ))
 
     def verify(path, commit, digest):
@@ -209,6 +263,15 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
     assert spec["env"]["BACH_ALLOW_ONEDRIVE_DB_FALLBACK"] == "0"
     assert spec["env"]["BACH_CONTROL_HOST"] == "127.0.0.1"
     assert spec["env"]["BACH_CONTROL_PORT"] == "0"
+    if host_platform == "darwin":
+        host_inference_dir = Path(spec["env"]["BACH_HOST_INFERENCE_DIR"])
+        assert host_inference_dir == host_home / ".bach" / "runtime" / "local-inference"
+        assert host_inference_dir.is_absolute()
+        assert not host_inference_dir.resolve(strict=False).is_relative_to((workspace / "state").resolve())
+        assert Path(spec["env"]["HOME"]) == (workspace / "state" / "home").resolve()
+        assert not (host_home / ".bach").exists(), "building the runtime spec must not create host state"
+    else:
+        assert "BACH_HOST_INFERENCE_DIR" not in spec["env"]
     assert spec["env"]["BACH_OCEAN_INSTALL_WORKSPACE"] == str(workspace.resolve())
     assert json.loads(spec["env"]["BACH_SKILLS_ROOTS"]) == [str((workspace / "skills").resolve())]
     assert Path(spec["env"]["HOME"]) == (workspace / "state" / "home").resolve()

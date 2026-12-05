@@ -12,6 +12,10 @@ import http.client
 import json
 import math
 import os
+try:
+    import pwd
+except ImportError:  # Windows has no POSIX account database module.
+    pwd = None
 import re
 import secrets
 import signal
@@ -858,6 +862,43 @@ def _ensure_bach_lock_roots_file(
             staging.unlink()
 
 
+def _bach_host_inference_dir() -> str | None:
+    """Use the effective macOS account home for host-wide Ollama coordination."""
+    if getattr(sys, "platform", None) != "darwin":
+        return None
+    if pwd is None:
+        raise LifecycleError("Der macOS-Hostpfad für die lokale Inferenz ist nicht sicher ermittelbar.")
+    try:
+        uid = os.getuid()
+        account = pwd.getpwuid(uid)
+        if account.pw_uid != uid or not isinstance(account.pw_dir, str) or not account.pw_dir:
+            raise ValueError("untrusted-effective-account")
+        home = Path(account.pw_dir)
+        if not home.is_absolute() or home.is_symlink() or not home.is_dir():
+            raise ValueError("invalid-effective-home")
+        if home.resolve(strict=True) != home:
+            raise ValueError("redirected-effective-home")
+        target = home / ".bach" / "runtime" / "local-inference"
+        current = home
+        for component in (".bach", "runtime", "local-inference"):
+            current = current / component
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError("redirected-or-invalid-host-inference-path")
+            if current.resolve(strict=True) != current:
+                raise ValueError("redirected-host-inference-path")
+        if not target.is_absolute() or target.resolve(strict=False) != target:
+            raise ValueError("noncanonical-host-inference-path")
+        return str(target)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+        raise LifecycleError(
+            "Der macOS-Hostpfad für die lokale Inferenz ist nicht sicher ermittelbar."
+        ) from exc
+
+
 def _bach_runtime_spec(
     provider: RuntimeProvider,
     components: list[dict[str, Any]],
@@ -1054,6 +1095,9 @@ def _bach_runtime_spec(
     }
     if lock_scanner is not None:
         runtime_env["BACH_HARVEST_LOCK_SCAN"] = lock_scanner
+    host_inference_dir = _bach_host_inference_dir()
+    if host_inference_dir is not None:
+        runtime_env["BACH_HOST_INFERENCE_DIR"] = host_inference_dir
     # POSIX virtual environments use a symlink beside pyvenv.cfg. Executing
     # the link target directly loses the environment and its dependencies.
     python_executable = Path(sys.executable).absolute()

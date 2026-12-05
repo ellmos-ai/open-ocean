@@ -67,6 +67,9 @@ class BachNativeProvider:
     async def slots(self, request) -> NativeResponse:
         return await self._request(request, "GET", "/api/system/core-agents")
 
+    async def workers(self, request) -> NativeResponse:
+        return await self._request(request, "GET", "/api/system/workers")
+
     async def timeline(self, request) -> NativeResponse:
         return await self._request(request, "GET", "/api/system/core-agents/timeline")
 

@@ -225,7 +225,7 @@ def verify_source_pins(
         raise ResolveError(
             f"bundles root must be the recipe repository root: got {recipe_root}, Git root is {git_root}"
         )
-    dirty = _git(recipe_root, "status", "--porcelain=v1", "--untracked-files=all")
+    dirty = _git(recipe_root, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
     if dirty:
         first = dirty.splitlines()[0]
         raise ResolveError(f"recipe checkout is not clean (first change: {first})")
@@ -319,7 +319,7 @@ def verify_source_pins(
     if not isinstance(verified_registry, dict):
         raise ResolveError("Skills Registry is not a JSON object")
 
-    final_dirty = _git(recipe_root, "status", "--porcelain=v1", "--untracked-files=all")
+    final_dirty = _git(recipe_root, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
     final_commit = _git(recipe_root, "rev-parse", "HEAD")
     if final_dirty or final_commit != recipe_pin["commit"]:
         raise ResolveError("recipe checkout changed while source pins were being verified")
@@ -371,7 +371,7 @@ def repin_source_pins(
         raise ResolveError(
             f"bundles root must be the recipe repository root: got {recipe_root}, Git root is {git_root}"
         )
-    dirty = _git(recipe_root, "status", "--porcelain=v1", "--untracked-files=all")
+    dirty = _git(recipe_root, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
     if dirty:
         first = dirty.splitlines()[0]
         raise ResolveError(f"recipe checkout is not clean (first change: {first})")

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
+import platform
 import socket
 import stat
 import subprocess
@@ -17,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 import tools.ocean_lifecycle as ocean_lifecycle
+from tools.catalog_projection import observe as observe_catalog
 from tools.ocean_lifecycle import (
     RUNTIME_STATE,
     LifecycleError,
@@ -299,6 +302,46 @@ def _write_runnable_ellmos_core_fixture(root: Path) -> dict[str, Path]:
     return fixture
 
 
+def _write_pinned_runnable_ellmos_core_fixture(root: Path) -> dict[str, Path]:
+    """Existing runtime fixture with a real local git pin and explicit binding overlay."""
+    fixture = _write_runnable_ellmos_core_fixture(root)
+    source = root / "ellmos-core"
+    (source / "ellmos-module.v2.json").write_text(json.dumps({
+        "schema": "ellmos.module.v2", "id": "ellmos-core", "provides": ["runtime.host"],
+    }), encoding="utf-8")
+    _git_fixture(source, "init", "--initial-branch=main")
+    _git_fixture(source, "config", "user.name", "OCEAN Test")
+    _git_fixture(source, "config", "user.email", "ocean-test@example.invalid")
+    _git_fixture(source, "add", ".")
+    _git_fixture(source, "commit", "--no-gpg-sign", "-m", "seal pinned runtime fixture")
+    commit = _git_fixture(source, "rev-parse", "HEAD")
+
+    catalog = json.loads(fixture["catalog"].read_text(encoding="utf-8"))
+    entry = catalog["modules"][0]
+    entry["source_of_truth"] = {"type": "git-repository", "repository": str(source)}
+    entry["commit_sha"] = commit
+    fixture["catalog"].write_text(json.dumps(catalog), encoding="utf-8")
+
+    overlay = {
+        "schema": "ellmos.open-ocean-component-bindings.v1",
+        "id": "fixture-runtime-binding",
+        "version": "1.0.0",
+        "authority": {"kind": "integration-overlay", "runtime_authority": False},
+        "bindings": {
+            "module:ellmos-core": {
+                "component_type": "module", "catalog_id": "ellmos-core",
+                "repository": str(source), "commit": commit,
+                "placement_id": "ellmos-core", "required_provides": ["runtime.host"],
+                "provider_manifest": "ellmos-module.v2.json",
+            },
+        },
+    }
+    overlay["content_hash"] = canonical_hash(overlay)
+    fixture["component_bindings"] = root / "component-bindings.json"
+    fixture["component_bindings"].write_text(json.dumps(overlay), encoding="utf-8")
+    return fixture
+
+
 def _free_tcp_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -499,8 +542,8 @@ def test_up_rejects_registry_drift_before_fetch_or_workspace_writes(tmp_path):
 
 @pytest.mark.slow
 def test_up_status_down_runs_one_real_sandboxed_runtime_round_trip(tmp_path):
-    """Catches a lifecycle that writes files but never reaches a live usable system."""
-    fixture = _write_runnable_ellmos_core_fixture(tmp_path)
+    """Exercise a pinned install, stop, and restart without replacing its generation."""
+    fixture = _write_pinned_runnable_ellmos_core_fixture(tmp_path)
     port = _free_tcp_port()
     common = [
         "--bundles-root", str(fixture["bundles_root"]),
@@ -509,6 +552,7 @@ def test_up_status_down_runs_one_real_sandboxed_runtime_round_trip(tmp_path):
         "--skills-registry", str(fixture["skills"]),
         "--source-pins", str(fixture["source_pins"]),
         "--workspace", str(fixture["workspace"]),
+        "--component-bindings", str(fixture["component_bindings"]),
     ]
     try:
         up = _run_ocean("up", *common, "--host", "127.0.0.1", "--port", str(port), "--apply", "--json")
@@ -518,6 +562,17 @@ def test_up_status_down_runs_one_real_sandboxed_runtime_round_trip(tmp_path):
         assert up_report["runtime"]["id"] == "ellmos-core"
         assert up_report["runtime"]["status"] == "running"
         assert up_report["runtime"]["url"] == f"http://127.0.0.1:{port}"
+        install_path = fixture["workspace"] / "ocean.install.json"
+        install_bytes = install_path.read_bytes()
+        install = json.loads(install_bytes)
+        generation = install["binding"]["generation_id"]
+        assert install["binding"]["host_id"] == platform.node()
+        installed = observe_catalog(workspace=fixture["workspace"], kind="module")
+        assert any(item["id"] == "ellmos-core" and item["measured"]["installed"] is True
+                   for item in installed["items"])
+        initial_instance = json.loads(
+            (fixture["workspace"] / "ocean.runtime.json").read_text(encoding="utf-8")
+        )["instance_id"]
         runtime_spec = json.loads(
             (fixture["workspace"] / "ocean.runtime-spec.json").read_text(encoding="utf-8")
         )
@@ -583,20 +638,91 @@ def test_up_status_down_runs_one_real_sandboxed_runtime_round_trip(tmp_path):
             time.sleep(0.05)
         assert stopped.returncode == 1
         assert json.loads(stopped.stdout)["runtime"]["control"] == "stopped"
+        stopped_projection = observe_catalog(workspace=fixture["workspace"], kind="module")
+        assert any(item["id"] == "ellmos-core" and item["measured"]["installed"] is True
+                   for item in stopped_projection["items"])
+        assert install_path.read_bytes() == install_bytes
 
         restarted = _run_ocean(
-            "up", *common,
-            "--host", "127.0.0.1",
-            "--port", str(port),
-            "--apply",
-            "--json",
+            "start", "--workspace", str(fixture["workspace"]),
+            "--host", "127.0.0.1", "--port", str(port), "--json",
         )
         assert restarted.returncode == 0, restarted.stderr
         restarted_report = json.loads(restarted.stdout)
         assert restarted_report["runtime"]["status"] == "running"
         assert restarted_report["runtime"]["health"] == "ok"
+        assert install_path.read_bytes() == install_bytes
+        restarted_state = json.loads(
+            (fixture["workspace"] / "ocean.runtime.json").read_text(encoding="utf-8")
+        )
+        assert restarted_state["instance_id"] != initial_instance
+        assert restarted_state["install_binding"]["generation_id"] == generation
+        restarted_projection = observe_catalog(workspace=fixture["workspace"], kind="module")
+        assert any(item["id"] == "ellmos-core" and item["measured"]["installed"] is True
+                   for item in restarted_projection["items"])
     finally:
         _run_ocean("down", "--workspace", str(fixture["workspace"]), "--json")
+
+
+def test_health_treats_invalid_http_status_line_as_not_ready(monkeypatch):
+    def malformed_response(*_args, **_kwargs):
+        raise http.client.BadStatusLine("GET /api/health HTTP/1.1")
+
+    monkeypatch.setattr(ocean_lifecycle.urllib.request, "urlopen", malformed_response)
+
+    assert ocean_lifecycle._health("http://127.0.0.1:8000/api/health", timeout=0.1) is False
+
+
+def test_bad_health_status_line_uses_deadline_stop_path_without_process_or_port(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_path = workspace / RUNTIME_STATE
+    actions = []
+    terminated = []
+
+    class FakeSupervisor:
+        pid = 12345
+
+        def __init__(self, command, **_kwargs):
+            spec = json.loads(Path(command[command.index("--spec") + 1]).read_text(encoding="utf-8"))
+            state_path.write_text(json.dumps({
+                "instance_id": spec["instance_id"], "status": "running",
+            }), encoding="utf-8")
+
+        def poll(self):
+            return None
+
+    def control_request(_state, action, **_kwargs):
+        actions.append(action)
+        if action == "stop":
+            state_path.write_text(json.dumps({"instance_id": _state["instance_id"], "status": "stopped"}),
+                                  encoding="utf-8")
+            return {"status": "stopped"}
+        return {"status": "running"}
+
+    def malformed_response(*_args, **_kwargs):
+        raise http.client.BadStatusLine("GET /api/health HTTP/1.1")
+
+    monkeypatch.setattr(ocean_lifecycle, "_assert_runtime_start_available", lambda *_a, **_k: None)
+    monkeypatch.setattr(ocean_lifecycle, "_runtime_spec_for_provider", lambda *_a, **_k: {
+        "health_url": "http://127.0.0.1:8000/api/health", "bind": {"host": "127.0.0.1", "port": 8000},
+    })
+    monkeypatch.setattr(ocean_lifecycle, "_write_json_private",
+                        lambda path, payload: path.write_text(json.dumps(payload), encoding="utf-8"))
+    monkeypatch.setattr(ocean_lifecycle.subprocess, "Popen", FakeSupervisor)
+    monkeypatch.setattr(ocean_lifecycle, "_control_request", control_request)
+    monkeypatch.setattr(ocean_lifecycle, "_terminate_supervisor", lambda _process: terminated.append(True))
+    monkeypatch.setattr(ocean_lifecycle.urllib.request, "urlopen", malformed_response)
+
+    with pytest.raises(LifecycleError, match="keinen grünen Health-Status"):
+        ocean_lifecycle._start_runtime_locked(
+            RuntimeProvider("fixture", "module:fixture", workspace, {}, None, {}), [], workspace,
+            workspace / "manifest.json", host="127.0.0.1", port=8000, startup_timeout=0.01,
+        )
+
+    assert actions == ["status", "stop"]
+    assert json.loads(state_path.read_text(encoding="utf-8"))["status"] == "stopped"
+    assert terminated == [True]
 
 
 def test_health_timeout_is_configurable_and_names_an_empty_runtime_log(tmp_path):
@@ -793,6 +919,7 @@ def test_start_recovers_an_installed_runtime_from_stale_running_state(tmp_path):
             "id": "ellmos-core",
             "status": "running",
             "url": f"http://127.0.0.1:{port}",
+            "instance_id": json.loads(state_path.read_text(encoding="utf-8"))["instance_id"],
             "health": "ok",
         }
         status = _run_ocean("status", "--workspace", str(fixture["workspace"]), "--json")

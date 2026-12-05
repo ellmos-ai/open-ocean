@@ -54,9 +54,9 @@ class OceanDevIntegrationTests(unittest.TestCase):
         self.catalog_path.write_text(json.dumps({"modules": [{
             "id": "present-module", "source_of_truth": {"type": "local-directory", "repository": "r"},
             "resolved_source": "present-module", "visibility": "public",
-            "kind": "runtime", "package": "present-module",
-            "provides": ["runtime.host"], "requires": ["routing.default"],
-            "entrypoints": {"service": "present-module serve"},
+            "kind": "module", "package": "present-module",
+            "provides": ["module.present"], "requires": ["routing.default"],
+            "entrypoints": {"cli": "present-module inspect"},
             "boundaries": {"network": "local", "data": "user-local"},
         }]}), encoding="utf-8")
 
@@ -159,7 +159,64 @@ class OceanDevIntegrationTests(unittest.TestCase):
         fetch = {o["ref"]: o for o in report["fetch"]}
         self.assertEqual(fetch["module:present-module"]["action"], "planned")
 
-    def test_report_exposes_resolved_runtime_metadata_for_lifecycle_consumers(self):
+    def test_apply_stops_before_writes_when_required_module_has_no_catalog_plan(self):
+        self.catalog_path.write_text(json.dumps({"modules": []}), encoding="utf-8")
+        dry_run_output = []
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            dry_code = main(self._common_args(apply=False), emitter=dry_run_output.append)
+        self.assertEqual(dry_code, 0)
+        dry_report = json.loads(dry_run_output[-1])
+        self.assertEqual(dry_report["fetch"][0]["action"], "no-catalog-entry")
+        self.assertFalse(self.workspace.exists())
+
+        apply_output = []
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            apply_code = main(self._common_args(apply=True) + ["--report", str(self.workspace / "blocked.json")],
+                              emitter=apply_output.append)
+        self.assertEqual(apply_code, 4)
+        report = json.loads(apply_output[-1])
+        self.assertEqual(report["preflight"]["state"], "blocked")
+        self.assertEqual(report["preflight"]["blocking_required_components"], [{
+            "ref": "module:present-module", "kind": "module", "reason": "no-catalog-entry",
+        }])
+        self.assertEqual(report["diagnostic_report"]["state"], "skipped")
+        self.assertEqual(report["diagnostic_report"]["reason"], "report path is inside an install target")
+        self.assertFalse(self.workspace.exists())
+
+        safe_report_path = self.root / "blocked-report.json"
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            safe_code = main(self._common_args(apply=True) + ["--report", str(safe_report_path)],
+                             emitter=lambda _: None)
+        self.assertEqual(safe_code, 4)
+        self.assertEqual(json.loads(safe_report_path.read_text(encoding="utf-8"))["diagnostic_report"]["state"],
+                         "written")
+        self.assertFalse(self.workspace.exists())
+
+    def test_apply_stops_before_writes_for_unresolved_required_skill(self):
+        manifest_path = self.bundles_root / "manifests" / "bundles" / "b1" / "bundle.v1.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["components"][1]["requirement"] = "required"
+        manifest.pop("content_hash", None)
+        manifest["content_hash"] = canonical_hash(manifest)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.skeleton.write_text(json.dumps({
+            "authority": {"runtime_authority": False},
+            "bundle_refs": [{"ref": "b1", "content_hash": manifest["content_hash"]}],
+            "rings": {"1": {"name": "core", "members": ["b1"]}},
+        }), encoding="utf-8")
+        self.registry_path.write_text(json.dumps({"components": []}), encoding="utf-8")
+
+        output = []
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            code = main(self._common_args(apply=True), emitter=output.append)
+        self.assertEqual(code, 4)
+        report = json.loads(output[-1])
+        self.assertEqual(report["preflight"]["blocking_required_components"], [{
+            "ref": "skill:decide", "kind": "skill", "reason": "unresolved",
+        }])
+        self.assertFalse(self.workspace.exists())
+
+    def test_report_projects_metadata_for_an_ordinary_present_module(self):
         report_path = self.root / "report.json"
 
         code = main(self._common_args(apply=False) + ["--report", str(report_path)])
@@ -167,18 +224,39 @@ class OceanDevIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         report = json.loads(report_path.read_text(encoding="utf-8"))
         modules = {item["ref"]: item for item in report["components"] if item["kind"] == "module"}
-        runtime = modules["module:present-module"]
-        self.assertEqual(runtime["status"], "resolved")
-        self.assertEqual(runtime["detail"]["catalog_id"], "present-module")
-        self.assertEqual(runtime["detail"]["provides"], ["runtime.host"])
-        self.assertEqual(runtime["detail"]["requires"], ["routing.default"])
-        self.assertEqual(runtime["detail"]["entrypoints"], {"service": "present-module serve"})
-        self.assertEqual(runtime["detail"]["package"], "present-module")
-        self.assertEqual(runtime["detail"]["kind"], "runtime")
+        module = modules["module:present-module"]
+        self.assertEqual(module["status"], "resolved")
+        self.assertEqual(module["detail"]["catalog_id"], "present-module")
+        self.assertEqual(module["detail"]["provides"], ["module.present"])
+        self.assertEqual(module["detail"]["requires"], ["routing.default"])
+        self.assertEqual(module["detail"]["entrypoints"], {"cli": "present-module inspect"})
+        self.assertEqual(module["detail"]["package"], "present-module")
+        self.assertEqual(module["detail"]["kind"], "module")
         self.assertEqual(
-            runtime["detail"]["local_path"],
+            module["detail"]["local_path"],
             str((self.catalog_path.parent / "present-module").resolve(strict=False)),
         )
+
+    def test_unbound_runtime_host_is_rejected_without_activation(self):
+        catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+        catalog["modules"][0].update({
+            "kind": "runtime", "provides": ["runtime.host"],
+            "entrypoints": {"service": "present-module serve"},
+        })
+        self.catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+        output = []
+
+        code = main(self._common_args(apply=True), emitter=output.append)
+
+        self.assertEqual(code, 4)
+        report = json.loads(output[-1])
+        fetch = {outcome["ref"]: outcome for outcome in report["fetch"]}
+        self.assertEqual(fetch["module:present-module"]["action"], "runtime-provider-requires-binding")
+        self.assertEqual(report["preflight"]["state"], "blocked")
+        self.assertEqual(report["preflight"]["blocking_required_components"], [{
+            "ref": "module:present-module", "kind": "module", "reason": "runtime-provider-requires-binding",
+        }])
+        self.assertFalse(self.workspace.exists())
 
     def test_default_skills_dir_is_under_workspace_not_live_claude_skills(self):
         report_path = self.root / "report.json"

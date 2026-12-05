@@ -7,8 +7,10 @@ Contracts (reference: BACH ``hub/_services/capability_inventory_service.py`` ``o
 * ``GET /api/capabilities/ocean``         ``bach.capability-inventory.v1``, kind ``ocean``, catalog ``ocean-host-sources``
 * ``GET /api/capabilities/skills/library`` ``bach.skill-library.v1``
 
-Nothing is written or mocked. A field OCEAN cannot prove is ``null`` (``installed`` is only ``true``/``false`` from the
-directory check, ``runtime_active`` is always ``null``). Paths are symbolic labels, never absolute.
+Nothing is written or mocked. ``installed`` is true only when the host/generation-bound installer receipt and pinned
+module revision agree; it is false only when a bound receipt names a module whose directory is absent. Otherwise it is
+``null``. ``code_present`` is just the independent workspace-directory observation. ``runtime_active`` remains
+separate and is currently ``null``. Paths are symbolic labels, never absolute.
 """
 from __future__ import annotations
 
@@ -19,10 +21,10 @@ import re
 from pathlib import Path
 
 try:
-    from .catalog_projection import (MAX_ITEMS, _child, _load_install, _modules, _read_bytes,
+    from .catalog_projection import (MAX_ITEMS, _bound_install, _child, _load_install_snapshot, _modules, _read_bytes,
                                      _redact)
 except ImportError:  # ocean_runtime.py direct entry point
-    from catalog_projection import (MAX_ITEMS, _child, _load_install, _modules, _read_bytes,
+    from catalog_projection import (MAX_ITEMS, _bound_install, _child, _load_install_snapshot, _modules, _read_bytes,
                                     _redact)
 
 OCEAN_SCHEMA = "bach.capability-inventory.v1"
@@ -49,15 +51,18 @@ def ocean_inventory(*, workspace: Path) -> dict:
     workspace = Path(workspace)
     sources: list[dict] = []
     errors: list[dict] = []
-    transaction, _plan = _load_install(workspace, sources)
+    transaction, _plan, install, install_bytes = _load_install_snapshot(workspace, sources)
+    binding = _bound_install(workspace, install, install_bytes)
     items = []
-    for module in _modules(transaction, workspace, next((s["generated_at"] for s in sources), None)):
-        proven = module["measured"]["installed"]  # True: identity proof read; False: directory absent; None: no proof
+    for module in _modules(transaction, workspace, next((s["generated_at"] for s in sources), None), binding):
+        proven = module["measured"]["installed"]
+        module_dir = _child(workspace, "modules", module["id"])
+        code_present = module_dir is not None and module_dir.is_dir()
         items.append({
             "id": module["id"], "name": module["name"], "description": module["description"],
             "version": module["version"], "source_version": module["pin"]["commit"] or module["pin"]["content_hash"],
-            "code_present": proven is not False,
-            # true only when the install state resolved the module AND an identity proof was read; never from a run
+            "code_present": code_present,
+            # true only when a bound installer receipt and pinned module revision agree; never from a run
             "installed": True if proven is True and module["status"] == "resolved" else (False if proven is False else None),
             "runtime_active": None, "evidence": module["measured"]["evidence"],
             "path": "<workspace>/modules/" + module["id"]})

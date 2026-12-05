@@ -19,6 +19,7 @@ Two kinds of tests here, deliberately:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -35,6 +36,7 @@ from tools.fetch_place import (
     plan_and_fetch,
     resolve_pin_for_module,
     verify_bound_provider,
+    verify_fetched_workspace_module,
 )
 
 VALID_SHA = "a" * 40
@@ -205,6 +207,35 @@ class FetchModuleAtShaRealGitTests(unittest.TestCase):
         self.assertEqual(proof["provider_id"], "system-explorer")
         self.assertEqual(proof["verified_provides"], ["software.endpoint.registry"])
 
+    def test_bound_provider_checks_declared_origin_with_offline_mirror(self):
+        dest = self.root / "bound-provider-mirrored"
+        fetch_module_at_sha(str(self.origin), self.sha, dest, dry_run=False)
+        public_origin = "https://example.invalid/system-explorer.git"
+        other_origin = "https://example.invalid/another-module.git"
+        mirror = self.origin.as_uri()
+        self._git(["remote", "set-url", "origin", public_origin], cwd=dest)
+        for url in (public_origin, other_origin):
+            self._git(["config", "--local", "--add", f"url.{mirror}.insteadOf", url], cwd=dest)
+        binding = {
+            "catalog_id": "system-explorer",
+            "repository": public_origin,
+            "commit": self.sha,
+            "placement_id": "software-endpoint-registry",
+            "required_provides": ["software.endpoint.registry"],
+            "provider_manifest": "ellmos-module.v2.json",
+        }
+
+        self.assertEqual(self._git(["remote", "get-url", "origin"], cwd=dest).stdout.strip(), mirror)
+        self.assertEqual(verify_bound_provider(dest, binding)["repository"], public_origin)
+
+        self._git(["remote", "set-url", "origin", other_origin], cwd=dest)
+        self.assertEqual(self._git(["remote", "get-url", "origin"], cwd=dest).stdout.strip(), mirror)
+        with self.assertRaisesRegex(FetchError, "repository"):
+            verify_bound_provider(dest, binding)
+        self._git(["config", "--local", "--add", "remote.origin.url", public_origin], cwd=dest)
+        with self.assertRaisesRegex(FetchError, "repository"):
+            verify_bound_provider(dest, binding)
+
     def test_bound_provider_rejects_an_unproven_capability(self):
         dest = self.root / "bound-provider-missing-capability"
         fetch_module_at_sha(str(self.origin), self.sha, dest, dry_run=False)
@@ -263,6 +294,179 @@ class FetchModuleAtShaRealGitTests(unittest.TestCase):
         self.assertEqual(outcomes[0].action, "fetched")
         self.assertEqual(comp.status, "resolved")
         self.assertTrue(comp.detail["binding"]["provider_verified"])
+
+    def test_unbound_catalog_module_resolves_only_after_verified_workspace_fetch(self):
+        catalog_path = self.root / "modules.catalog.json"
+        catalog_path.write_text(json.dumps({"modules": [{
+            "id": "system-explorer",
+            "commit_sha": self.sha,
+            "source_of_truth": {"type": "git-repository", "repository": str(self.origin)},
+        }]}), encoding="utf-8")
+        comp = _component("module:system-explorer", "unresolved", {
+            "catalog_id": "system-explorer",
+            "source_type": "git-repository",
+            "present_locally": False,
+            "repository": str(self.origin),
+        })
+        workspace = self.root / "workspace"
+
+        planned = plan_and_fetch([comp], catalog_path, workspace, apply=False)
+        self.assertEqual(planned[0].action, "planned")
+        self.assertEqual(comp.status, "unresolved")
+        self.assertFalse((workspace / "modules" / "system-explorer").exists())
+
+        applied = plan_and_fetch([comp], catalog_path, workspace, apply=True)
+        dest = workspace / "modules" / "system-explorer"
+        self.assertEqual(applied[0].action, "fetched")
+        self.assertEqual(applied[0].detail["verification"]["head"], self.sha)
+        self.assertEqual(applied[0].detail["verification"]["git_root"], str(dest.resolve()))
+        self.assertEqual(comp.status, "resolved")
+        self.assertEqual(Path(comp.detail["local_path"]), dest.resolve())
+        self.assertTrue(comp.detail["present_locally"])
+
+    def test_unbound_catalog_module_rejects_component_origin_mismatch(self):
+        catalog_path = self.root / "modules.catalog.json"
+        catalog_path.write_text(json.dumps({"modules": [{
+            "id": "system-explorer",
+            "commit_sha": self.sha,
+            "source_of_truth": {"type": "git-repository", "repository": str(self.origin)},
+        }]}), encoding="utf-8")
+        comp = _component("module:system-explorer", "unresolved", {
+            "catalog_id": "system-explorer",
+            "source_type": "git-repository",
+            "present_locally": False,
+            "repository": str(self.root / "different-origin"),
+        })
+
+        result = plan_and_fetch([comp], catalog_path, self.root / "workspace", apply=True)
+
+        self.assertEqual(result[0].action, "failed")
+        self.assertEqual(comp.status, "unresolved")
+        self.assertFalse((self.root / "workspace" / "modules" / "system-explorer").exists())
+
+    def test_unbound_runtime_host_remains_blocked_without_v2_binding(self):
+        catalog_path = self.root / "modules.catalog.json"
+        catalog_path.write_text(json.dumps({"modules": [{
+            "id": "system-explorer",
+            "commit_sha": self.sha,
+            "source_of_truth": {"type": "git-repository", "repository": str(self.origin)},
+        }]}), encoding="utf-8")
+        comp = _component("module:system-explorer", "unresolved", {
+            "catalog_id": "system-explorer",
+            "source_type": "git-repository",
+            "present_locally": False,
+            "repository": str(self.origin),
+            "provides": ["runtime.host"],
+        })
+
+        result = plan_and_fetch([comp], catalog_path, self.root / "workspace", apply=True)
+
+        self.assertEqual(result[0].action, "runtime-provider-requires-binding")
+        self.assertEqual(comp.status, "unresolved")
+        self.assertFalse((self.root / "workspace" / "modules" / "system-explorer").exists())
+
+    def test_unbound_workspace_verification_rejects_redirected_git_directory(self):
+        workspace = self.root / "workspace"
+        dest = workspace / "modules" / "system-explorer"
+        fetch_module_at_sha(str(self.origin), self.sha, dest, dry_run=False)
+        git_dir = dest.resolve() / ".git"  # verifier inspects the resolved checkout (macOS: /var -> /private/var)
+        outside_git_dir = self.root / "foreign" / ".git"
+        original_resolve = Path.resolve
+
+        def redirected_resolve(path, *, strict=False):
+            if path == git_dir:
+                return outside_git_dir
+            return original_resolve(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", redirected_resolve):
+            with self.assertRaisesRegex(FetchError, "Git directory is redirected"):
+                verify_fetched_workspace_module(dest, workspace, "system-explorer", str(self.origin), self.sha)
+
+    def test_workspace_verifier_ignores_ambient_git_repository_and_config_overrides(self):
+        workspace = self.root / "workspace"
+        dest = workspace / "modules" / "system-explorer"
+        fetch_module_at_sha(str(self.origin), self.sha, dest, dry_run=False)
+        foreign_worktree = self.root / "foreign-worktree"
+        foreign_worktree.mkdir()
+        ambient = {
+            "GIT_DIR": str(self.origin / ".git"),
+            "GIT_WORK_TREE": str(foreign_worktree),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "remote.origin.url",
+            "GIT_CONFIG_VALUE_0": "https://example.invalid/ambient-override.git",
+        }
+
+        with mock.patch.dict(os.environ, ambient):
+            proof = verify_fetched_workspace_module(
+                dest, workspace, "system-explorer", str(self.origin), self.sha,
+            )
+
+        self.assertEqual(proof["head"], self.sha)
+        self.assertEqual(proof["repository"], str(self.origin))
+        self.assertEqual(proof["git_root"], str(dest.resolve()))
+
+    def test_failed_workspace_proof_removes_the_clean_checkout_created_by_this_fetch(self):
+        catalog_path = self.root / "modules.catalog.json"
+        catalog_path.write_text(json.dumps({"modules": [{
+            "id": "system-explorer",
+            "commit_sha": self.sha,
+            "source_of_truth": {"type": "git-repository", "repository": str(self.origin)},
+        }]}), encoding="utf-8")
+        comp = _component("module:system-explorer", "unresolved", {
+            "catalog_id": "system-explorer",
+            "source_type": "git-repository",
+            "present_locally": False,
+            "repository": str(self.origin),
+        })
+        workspace = self.root / "workspace"
+        dest = workspace / "modules" / "system-explorer"
+
+        with mock.patch(
+            "tools.fetch_place.verify_fetched_workspace_module",
+            side_effect=FetchError("synthetic post-fetch proof rejection"),
+        ):
+            outcomes = plan_and_fetch([comp], catalog_path, workspace, apply=True)
+
+        self.assertEqual(outcomes[0].action, "failed")
+        self.assertEqual(outcomes[0].detail["cleanup"], "removed-owned-checkout")
+        self.assertEqual(comp.status, "unresolved")
+        self.assertFalse(dest.exists())
+
+        retry = plan_and_fetch([comp], catalog_path, workspace, apply=True)
+        self.assertEqual(retry[0].action, "fetched")
+        self.assertEqual(comp.status, "resolved")
+        self.assertTrue(dest.is_dir())
+
+    def test_failed_workspace_proof_preserves_a_checkout_changed_after_fetch(self):
+        catalog_path = self.root / "modules.catalog.json"
+        catalog_path.write_text(json.dumps({"modules": [{
+            "id": "system-explorer",
+            "commit_sha": self.sha,
+            "source_of_truth": {"type": "git-repository", "repository": str(self.origin)},
+        }]}), encoding="utf-8")
+        comp = _component("module:system-explorer", "unresolved", {
+            "catalog_id": "system-explorer",
+            "source_type": "git-repository",
+            "present_locally": False,
+            "repository": str(self.origin),
+        })
+        workspace = self.root / "workspace"
+        dest = workspace / "modules" / "system-explorer"
+
+        def mutate_then_reject(path, *_args, **_kwargs):
+            (path / "external-change.txt").write_text("preserve uncertain state", encoding="utf-8")
+            raise FetchError("synthetic post-fetch proof rejection")
+
+        with mock.patch(
+            "tools.fetch_place.verify_fetched_workspace_module", side_effect=mutate_then_reject,
+        ):
+            outcomes = plan_and_fetch([comp], catalog_path, workspace, apply=True)
+
+        self.assertEqual(outcomes[0].action, "failed")
+        self.assertEqual(outcomes[0].detail["cleanup"], "preserved-checkout")
+        self.assertIn("refusing cleanup", outcomes[0].detail["error"])
+        self.assertEqual(comp.status, "unresolved")
+        self.assertEqual((dest / "external-change.txt").read_text(encoding="utf-8"), "preserve uncertain state")
 
 
 class ForceRmtreeTests(unittest.TestCase):
@@ -440,7 +644,10 @@ class PlanAndFetchTests(unittest.TestCase):
     def test_git_repository_with_commit_sha_is_pinnable_despite_semver_version(self):
         """The exact case build_catalog.py's new field exists to fix: a
         module with a human semver version but a real builder-computed pin."""
-        self._write_catalog([{"id": "WikiStub-Seed", "version": "0.1.0", "commit_sha": VALID_SHA}])
+        self._write_catalog([{
+            "id": "WikiStub-Seed", "version": "0.1.0", "commit_sha": VALID_SHA,
+            "source_of_truth": {"type": "git-repository", "repository": "https://example.invalid/repo.git"},
+        }])
         comp = _component("module:WikiStub-Seed", "unresolved", {
             "catalog_id": "WikiStub-Seed", "source_type": "git-repository",
             "present_locally": False, "repository": "https://example.invalid/repo.git",
@@ -461,13 +668,17 @@ class PlanAndFetchTests(unittest.TestCase):
         self.assertIsNone(outcomes[0].detail["raw_commit_sha"])
 
     def test_git_repository_with_real_sha_is_planned_in_dry_run(self):
-        self._write_catalog([{"id": "some-module", "version": VALID_SHA}])
+        self._write_catalog([{
+            "id": "some-module", "version": VALID_SHA,
+            "source_of_truth": {"type": "git-repository", "repository": "https://example.invalid/repo.git"},
+        }])
         comp = _component("module:some-module", "unresolved", {
             "catalog_id": "some-module", "source_type": "git-repository",
             "present_locally": False, "repository": "https://example.invalid/repo.git",
         })
         outcomes = plan_and_fetch([comp], self.catalog_path, self.workspace, apply=False)
         self.assertEqual(outcomes[0].action, "planned")
+        self.assertEqual(comp.status, "unresolved")
         # dry-run must not touch the filesystem at all
         self.assertFalse((self.workspace / "modules" / "some-module").exists())
 
@@ -475,17 +686,24 @@ class PlanAndFetchTests(unittest.TestCase):
         dest = self.workspace / "modules" / "some-module"
         dest.mkdir(parents=True)
         (dest / "already-here.txt").write_text("do not touch")
-        self._write_catalog([{"id": "some-module", "version": VALID_SHA}])
+        self._write_catalog([{
+            "id": "some-module", "version": VALID_SHA,
+            "source_of_truth": {"type": "git-repository", "repository": "https://example.invalid/repo.git"},
+        }])
         comp = _component("module:some-module", "unresolved", {
             "catalog_id": "some-module", "source_type": "git-repository",
             "present_locally": False, "repository": "https://example.invalid/repo.git",
         })
         outcomes = plan_and_fetch([comp], self.catalog_path, self.workspace, apply=True)
         self.assertEqual(outcomes[0].action, "skipped-present-in-workspace")
+        self.assertEqual(comp.status, "unresolved")
         self.assertEqual((dest / "already-here.txt").read_text(), "do not touch")
 
     def test_missing_repository_url_fails_without_crashing(self):
-        self._write_catalog([{"id": "some-module", "version": VALID_SHA}])
+        self._write_catalog([{
+            "id": "some-module", "version": VALID_SHA,
+            "source_of_truth": {"type": "git-repository", "repository": None},
+        }])
         comp = _component("module:some-module", "unresolved", {
             "catalog_id": "some-module", "source_type": "git-repository",
             "present_locally": False, "repository": None,

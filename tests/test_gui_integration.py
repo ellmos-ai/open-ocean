@@ -117,7 +117,10 @@ def test_transaction_cli_wires_gui_plan_apply_and_rollback(tmp_path, capsys):
     bundles = tmp_path / "bundles"
     bundle_dir = bundles / "manifests" / "bundles" / "gui-fixture"
     bundle_dir.mkdir(parents=True)
-    bundle = {"schema": "ellmos.bundle.v1", "id": "gui-fixture", "version": "1.0.0", "components": [], "choice_groups": []}
+    bundle = {"schema": "ellmos.bundle.v1", "id": "gui-fixture", "version": "1.0.0",
+              "components": [{"type": "module", "ref": {"ref": "module:ellmos-system-gui"},
+                              "role": "synthetic-gui", "requirement": "required",
+                              "provides": ["shared-gui.host"], "consumes": []}], "choice_groups": []}
     bundle["content_hash"] = canonical_hash(bundle)
     (bundle_dir / "bundle.v1.json").write_text(json.dumps(bundle))
     system = tmp_path / "system.json"

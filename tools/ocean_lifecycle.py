@@ -8,27 +8,46 @@ the missing product concern: selecting and operating one declared ``runtime.host
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import math
 import os
+try:
+    import pwd
+except ImportError:  # Windows has no POSIX account database module.
+    pwd = None
+import re
 import secrets
 import signal
+import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+import warnings
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from tools.install_binding import binding_for_runtime, new_install_binding
 from tools.module_binding import bound_module_dir
+from tools.fetch_place import FetchError, verify_bound_provider, verify_fetched_workspace_module
+from tools.runtime_supervisor import _child_environment
 from tools.source_pins import DEFAULT_SOURCE_PINS
 from tools.gui_release import GuiReleaseError, verify_installed_gui
+from tools.bach_catalog_handoff import (
+    CatalogHandoffError,
+    capture_selected_catalog,
+    public_catalog_snapshot,
+    transaction_catalog_bytes,
+)
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -155,6 +174,24 @@ def select_runtime_provider(components: list[dict[str, Any]]) -> RuntimeProvider
         )
     component = candidates[0]
     detail = component["detail"]
+    if detail.get("catalog_id") == "bach":
+        binding = detail.get("binding")
+        proof = binding.get("verification") if isinstance(binding, dict) else None
+        if (
+            component.get("ref") != "module:bach"
+            or not isinstance(binding, dict)
+            or binding.get("catalog_id") != "bach"
+            or binding.get("placement_id") != "bach"
+            or binding.get("provider_manifest") != "ellmos-module.v2.json"
+            or "runtime.host" not in (binding.get("required_provides") or [])
+            or binding.get("provider_verified") is not True
+            or not isinstance(proof, dict)
+            or proof.get("provider_id") != "bach"
+            or proof.get("head") != binding.get("commit")
+            or "runtime.host" not in (proof.get("verified_provides") or [])
+            or proof.get("manifest") != str(Path(detail.get("local_path", "")) / "ellmos-module.v2.json")
+        ):
+            raise LifecycleError("BACH runtime.host benötigt einen verifizierten v2-Provider-Pin.")
     raw_path = detail.get("local_path")
     if not isinstance(raw_path, str) or not raw_path:
         raise LifecycleError(f"Runtime-Anbieter {component['ref']} hat keinen lokalen Quellpfad.")
@@ -171,11 +208,34 @@ def select_runtime_provider(components: list[dict[str, Any]]) -> RuntimeProvider
     )
 
 
-def lifecycle_plan(transaction_report: dict[str, Any]) -> dict[str, Any]:
+def lifecycle_plan(
+    transaction_report: dict[str, Any],
+    *,
+    allow_planned_runtime: bool = False,
+    workspace: Path | None = None,
+) -> dict[str, Any]:
     components = transaction_report.get("components")
     if not isinstance(components, list):
         raise LifecycleError("Transaktionsbericht enthält keine Komponentenauflösung.")
-    runtime = select_runtime_provider(components)
+    try:
+        provider = select_runtime_provider(components)
+        runtime = {**provider.as_dict(), "status": "resolved"}
+        runtime_ready = True
+    except LifecycleError:
+        resolved_runtime_components = [
+            item for item in components
+            if isinstance(item, dict)
+            and item.get("kind") == "module"
+            and item.get("status") == "resolved"
+            and isinstance(item.get("detail"), dict)
+            and "runtime.host" in (item["detail"].get("provides") or [])
+        ]
+        if not allow_planned_runtime or resolved_runtime_components:
+            raise
+        if workspace is None:
+            raise LifecycleError("Ein geplanter Runtime-Pfad benötigt den ausdrücklich angegebenen Workspace.")
+        runtime = _planned_bound_runtime(transaction_report, workspace)
+        runtime_ready = False
     required_missing = sorted(
         str(component.get("ref"))
         for component in components
@@ -191,13 +251,102 @@ def lifecycle_plan(transaction_report: dict[str, Any]) -> dict[str, Any]:
             "mode": composition.get("mode"),
             "schema": composition.get("schema"),
         },
-        "runtime": runtime.as_dict(),
+        "runtime": runtime,
         "readiness": {
-            "runtime_host": True,
+            "runtime_host": runtime_ready,
+            "runtime_host_status": "resolved" if runtime_ready else "planned",
             "required_components_missing": required_missing,
             "full_composition": not required_missing,
         },
         "transaction": transaction_report,
+    }
+
+
+def _planned_bound_runtime(transaction_report: dict[str, Any], workspace: Path) -> dict[str, Any]:
+    """Describe one exact BACH binding without presenting its pin as ready.
+
+    A source pin is only a declaration until Fetch/Place proves the repository,
+    commit, clean workspace destination, and provider manifest. The preview is
+    accepted only when the transaction's dry-run record agrees with the binding.
+    """
+    components = transaction_report.get("components")
+    if not isinstance(components, list):
+        raise LifecycleError("Die Komposition enthält keinen lokal aufgelösten Anbieter für runtime.host.")
+    workspace_root = Path(workspace).resolve(strict=False)
+    runtime_components = [
+        item for item in components
+        if isinstance(item, dict)
+        and item.get("kind") == "module"
+        and isinstance(item.get("detail"), dict)
+        and "runtime.host" in (item["detail"].get("provides") or [])
+    ]
+    if len(runtime_components) != 1:
+        raise LifecycleError("Für einen geplanten Laufzeit-Provider muss genau ein runtime.host deklariert sein.")
+    component = runtime_components[0]
+    detail = component["detail"]
+    binding = detail.get("binding")
+    entrypoints = detail.get("entrypoints")
+    if (
+        component.get("ref") != "module:bach"
+        or component.get("status") != "unresolved"
+        or detail.get("catalog_id") != "bach"
+        or not isinstance(binding, dict)
+        or binding.get("catalog_id") != "bach"
+        or binding.get("placement_id") != "bach"
+        or binding.get("provider_manifest") != "ellmos-module.v2.json"
+        or "runtime.host" not in (binding.get("required_provides") or [])
+        or detail.get("catalog_repository_matches_binding") is not True
+        or not isinstance(binding.get("repository"), str)
+        or not binding.get("repository")
+        or not isinstance(binding.get("commit"), str)
+        or len(binding["commit"]) != 40
+        or any(char not in "0123456789abcdef" for char in binding["commit"])
+        or detail.get("source_type") != "git-repository"
+        or not isinstance(entrypoints, dict)
+        or entrypoints.get("service") != "gui.server"
+    ):
+        raise LifecycleError("Der geplante BACH-Provider besitzt keine vollständige exakte Workspace-Bindung.")
+
+    fetches = transaction_report.get("fetch")
+    if not isinstance(fetches, list):
+        raise LifecycleError("Der geplante BACH-Provider hat keinen Fetch/Place-Nachweis.")
+    matches = [
+        item for item in fetches
+        if isinstance(item, dict) and item.get("ref") == component["ref"]
+    ]
+    if len(matches) != 1:
+        raise LifecycleError("Der geplante BACH-Provider hat keinen eindeutigen Fetch/Place-Eintrag.")
+    fetch = matches[0]
+    fetch_detail = fetch.get("detail") if isinstance(fetch.get("detail"), dict) else {}
+    expected_dest = (workspace_root / "modules" / "bach").resolve(strict=False)
+    try:
+        observed_dest = Path(fetch_detail.get("dest", "")).resolve(strict=False)
+    except (OSError, TypeError, ValueError):
+        observed_dest = None
+    if (
+        fetch.get("action") != "planned"
+        or fetch_detail.get("pin_source") != "component-binding"
+        or fetch_detail.get("catalog_id") != "bach"
+        or fetch_detail.get("placement_id") != "bach"
+        or fetch_detail.get("sha") != binding["commit"]
+        or fetch_detail.get("repository") != binding["repository"]
+        or observed_dest != expected_dest
+    ):
+        raise LifecycleError("Der BACH-Fetchplan stimmt nicht exakt mit dem Provider-Pin und Workspace-Ziel überein.")
+    return {
+        "id": "bach",
+        "ref": "module:bach",
+        "capability": "runtime.host",
+        "status": "planned",
+        "planned_path": str(expected_dest),
+        "entrypoints": dict(entrypoints),
+        "package": detail.get("package"),
+        "source_pin": {
+            "repository": binding["repository"],
+            "commit": binding["commit"],
+            "provider_manifest": binding["provider_manifest"],
+            "verified": False,
+        },
     }
 
 
@@ -214,7 +363,7 @@ def plan_from_paths(
     gui_source_commit: str | None = None,
     gui_archive_sha256: str | None = None,
 ) -> dict[str, Any]:
-    return lifecycle_plan(run_transaction(
+    transaction = run_transaction(
         bundles_root=bundles_root,
         system_manifest=system_manifest,
         modules_catalog=modules_catalog,
@@ -224,7 +373,8 @@ def plan_from_paths(
         source_pins=source_pins,
         apply=False,
         gui_archive=gui_archive, gui_source_commit=gui_source_commit, gui_archive_sha256=gui_archive_sha256,
-    ))
+    )
+    return lifecycle_plan(transaction, allow_planned_runtime=True, workspace=workspace)
 
 
 def _now() -> str:
@@ -485,7 +635,828 @@ def _ellmos_core_runtime_spec(
     }
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _bach_import_roots(
+    system_root: Path,
+    workspace: Path,
+    components: list[dict[str, Any]],
+    fetch_receipts: list[dict[str, Any]] | None,
+) -> list[str]:
+    """Use Task-Master's selection package when composed and locally verified."""
+    roots = [str(system_root.resolve(strict=True))]
+    selected = [item for item in components if item.get("ref") == "module:task-master"
+                and item.get("status") == "resolved"]
+    fetched = [item for item in (fetch_receipts or []) if item.get("ref") == "module:task-master"
+               and item.get("action") == "fetched"]
+    if selected and fetched:
+        if len(selected) != 1 or len(fetched) != 1:
+            raise LifecycleError("Task-Master ist nicht eindeutig an diese BACH-Komposition gebunden.")
+        try:
+            source = bound_module_dir(selected[0], "task-master", workspace / "modules")
+            detail = fetched[0]["detail"]
+            repository = selected[0]["detail"]["repository"]
+            proof = verify_fetched_workspace_module(source, workspace, "task-master", repository, detail["sha"])
+            if proof != detail.get("verification"):
+                raise ValueError("task-master-source-proof-mismatch")
+            for name in ("__init__.py", "worker_selection.py"):
+                packaged_file = source / "taskplan" / name
+                if packaged_file.resolve(strict=True) != packaged_file or not packaged_file.is_file():
+                    raise ValueError("invalid-taskplan-package-path")
+        except (OSError, ValueError, KeyError, TypeError, FetchError) as exc:
+            raise LifecycleError("Das komponierte Task-Master-Paket ist lokal nicht mehr verifizierbar.") from exc
+        roots.append(str(source))
+
+    hook_modules = (
+        ("module:WORKFLOWHOOKER", "WORKFLOWHOOKER", None, "workflowhooker", ("__init__.py", "cli.py")),
+        ("module:hook-master", "hook-master", "src", "hook_master", ("__init__.py",)),
+    )
+    selected = {
+        ref: [item for item in components if item.get("ref") == ref]
+        for ref, *_ in hook_modules
+    }
+    if any(len(items) > 1 for items in selected.values()):
+        raise LifecycleError("WorkflowHooker und hook-master sind nicht eindeutig an diese BACH-Komposition gebunden.")
+    if not all(selected.values()):
+        # A lone WorkflowHooker is a supported legacy composition. A lone
+        # hook-master is inert; neither half adds an import root.
+        return roots
+
+    receipts = {
+        ref: [item for item in (fetch_receipts or []) if item.get("ref") == ref]
+        for ref, *_ in hook_modules
+    }
+    if any(len(items) != 1 for items in receipts.values()):
+        raise LifecycleError("WorkflowHooker und hook-master benötigen je genau einen frischen Fetch-Beleg.")
+    try:
+        for ref, catalog_id, source_subdir, package_name, required_files in hook_modules:
+            component = selected[ref][0]
+            receipt = receipts[ref][0]
+            if (
+                component.get("kind") != "module"
+                or component.get("status") != "resolved"
+                or receipt.get("action") != "fetched"
+            ):
+                raise ValueError("hook-module-is-not-a-resolved-fresh-fetch")
+            component_detail = component["detail"]
+            receipt_detail = receipt["detail"]
+            repository = component_detail["repository"]
+            source = bound_module_dir(component, catalog_id, workspace / "modules")
+            proof = verify_fetched_workspace_module(
+                source, workspace, catalog_id, repository, receipt_detail["sha"],
+            )
+            if proof != receipt_detail.get("verification"):
+                raise ValueError("hook-module-source-proof-mismatch")
+            python_root = source if source_subdir is None else source / source_subdir
+            package_root = python_root / package_name
+            if (
+                python_root.is_symlink()
+                or python_root.resolve(strict=True) != python_root
+                or not python_root.is_dir()
+                or package_root.is_symlink()
+                or package_root.resolve(strict=True) != package_root
+                or not package_root.is_dir()
+            ):
+                raise ValueError("invalid-hook-module-package-root")
+            for name in required_files:
+                packaged_file = package_root / name
+                if (
+                    packaged_file.is_symlink()
+                    or packaged_file.resolve(strict=True) != packaged_file
+                    or not packaged_file.is_file()
+                ):
+                    raise ValueError("invalid-hook-module-package-file")
+            roots.append(str(python_root))
+    except (OSError, ValueError, KeyError, TypeError, FetchError) as exc:
+        raise LifecycleError("Das komponierte WorkflowHooker-/hook-master-Paar ist lokal nicht mehr verifizierbar.") from exc
+    return roots
+
+
+def _bach_lock_scanner_path(
+    workspace: Path,
+    components: list[dict[str, Any]],
+    fetch_receipts: list[dict[str, Any]] | None,
+) -> str | None:
+    """Use Lock-Master only from its exact, clean fetched workspace checkout."""
+    selected = [item for item in components if item.get("ref") == "module:lock-master"
+                and item.get("status") == "resolved"]
+    fetched = [item for item in (fetch_receipts or []) if item.get("ref") == "module:lock-master"
+               and item.get("action") == "fetched"]
+    if not selected or not fetched:
+        return None
+    if len(selected) != 1 or len(fetched) != 1:
+        raise LifecycleError("Lock-Master ist nicht eindeutig an diese BACH-Komposition gebunden.")
+    try:
+        source = bound_module_dir(selected[0], "lock-master", workspace / "modules")
+        detail = fetched[0]["detail"]
+        repository = selected[0]["detail"]["repository"]
+        proof = verify_fetched_workspace_module(source, workspace, "lock-master", repository, detail["sha"])
+        if proof != detail.get("verification"):
+            raise ValueError("lock-master-source-proof-mismatch")
+        scanner = source / "lock_scan.py"
+        canonical_files = (
+            scanner,
+            source / "pure-locking" / "lock_scan.py",
+            source / "pure-locking" / "lock_utils.py",
+            source / "pure-locking" / "lock_roots.example.json",
+        )
+        for path in canonical_files:
+            if path.is_symlink() or path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError("invalid-lock-master-scanner-path")
+        return str(scanner)
+    except (OSError, ValueError, KeyError, TypeError, FetchError) as exc:
+        raise LifecycleError("Das komponierte Lock-Master-Paket ist lokal nicht mehr verifizierbar.") from exc
+
+
+def _ensure_bach_lock_roots_file(
+    workspace: Path,
+    state_root: Path,
+    runtime_root: Path,
+    lock_scanner: str,
+) -> Path:
+    """Publish the workspace-bounded Lock-Master configuration without replacing it."""
+    workspace_root = Path(workspace).resolve(strict=True)
+    state_root = _workspace_owned_path(workspace_root, state_root, "BACH lock root")
+    runtime_root = _workspace_owned_path(workspace_root, runtime_root, "BACH lock configuration")
+    scanner = _workspace_owned_path(workspace_root, Path(lock_scanner), "Lock-Master scanner")
+    example_path = scanner.parent / "pure-locking" / "lock_roots.example.json"
+    example_path = _workspace_owned_path(workspace_root, example_path, "Lock-Master root schema")
+    if scanner.is_symlink() or not scanner.is_file() or example_path.is_symlink() or not example_path.is_file():
+        raise LifecycleError("Lock-Master-Scanner oder sein Root-Schema ist nicht verfügbar.")
+    try:
+        example = json.loads(example_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LifecycleError("Das Lock-Master-Root-Schema ist nicht lesbar.") from exc
+    if not isinstance(example, dict):
+        raise LifecycleError("Das Lock-Master-Root-Schema ist ungültig.")
+    default_max_depth = example.get("default_max_depth")
+    shallow_depth = example.get("shallow_depth")
+    skip_dirs = example.get("skip_dirs")
+    if (type(default_max_depth) is not int or default_max_depth < 1
+            or type(shallow_depth) is not int or shallow_depth < 1
+            or not isinstance(skip_dirs, list)
+            or any(not isinstance(item, str) or not item for item in skip_dirs)):
+        raise LifecycleError("Das Lock-Master-Root-Schema enthält ungültige Scan-Grenzen.")
+
+    value = {
+        "_comment": "Ocean-managed BACH runtime roots. State only; do not edit.",
+        "default_max_depth": default_max_depth,
+        "shallow_depth": shallow_depth,
+        "skip_dirs": skip_dirs,
+        "roots": [{"path": str(state_root)}],
+        "caches": [],
+    }
+    target = _workspace_owned_path(workspace_root, runtime_root / "lock-roots.json",
+                                   "BACH lock configuration")
+    payload = (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def verify_existing() -> Path:
+        if target.is_symlink() or not target.is_file():
+            raise LifecycleError("Die vorhandene BACH-Lock-Root-Konfiguration ist keine reguläre Datei.")
+        try:
+            info = target.stat()
+            current = target.read_bytes()
+        except OSError as exc:
+            raise LifecycleError("Die vorhandene BACH-Lock-Root-Konfiguration ist nicht lesbar.") from exc
+        if info.st_nlink != 1 or current != payload:
+            raise LifecycleError("Die vorhandene BACH-Lock-Root-Konfiguration weicht vom verifizierten Workspace ab.")
+        return target
+
+    if target.exists() or target.is_symlink():
+        return verify_existing()
+
+    staging = _workspace_owned_path(
+        workspace_root,
+        runtime_root / f".lock-roots.{uuid.uuid4().hex}.tmp",
+        "BACH lock configuration staging",
+    )
+    fd = None
+    try:
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(staging, target)
+        except FileExistsError:
+            return verify_existing()
+        except OSError as exc:
+            raise LifecycleError("Die BACH-Lock-Root-Konfiguration konnte nicht ohne Überschreiben angelegt werden.") from exc
+        try:
+            staging.unlink()
+        except OSError as exc:
+            # The target is ours, but leaving the staging hard link would make
+            # the published file fail the single-link integrity check.
+            with contextlib.suppress(OSError):
+                target.unlink()
+            raise LifecycleError("Die temporäre BACH-Lock-Root-Datei konnte nicht entfernt werden.") from exc
+        _workspace_owned_path(workspace_root, target, "BACH lock configuration")
+        return verify_existing()
+    except OSError as exc:
+        raise LifecycleError("Die BACH-Lock-Root-Konfiguration konnte nicht erstellt werden.") from exc
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            staging.unlink()
+
+
+def _bach_host_inference_dir() -> str | None:
+    """Use the effective macOS account home for host-wide Ollama coordination."""
+    if getattr(sys, "platform", None) != "darwin":
+        return None
+    if pwd is None:
+        raise LifecycleError("Der macOS-Hostpfad für die lokale Inferenz ist nicht sicher ermittelbar.")
+    try:
+        uid = os.getuid()
+        account = pwd.getpwuid(uid)
+        if account.pw_uid != uid or not isinstance(account.pw_dir, str) or not account.pw_dir:
+            raise ValueError("untrusted-effective-account")
+        home = Path(account.pw_dir)
+        if not home.is_absolute() or home.is_symlink() or not home.is_dir():
+            raise ValueError("invalid-effective-home")
+        if home.resolve(strict=True) != home:
+            raise ValueError("redirected-effective-home")
+        target = home / ".bach" / "runtime" / "local-inference"
+        current = home
+        for component in (".bach", "runtime", "local-inference"):
+            current = current / component
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError("redirected-or-invalid-host-inference-path")
+            if current.resolve(strict=True) != current:
+                raise ValueError("redirected-host-inference-path")
+        if not target.is_absolute() or target.resolve(strict=False) != target:
+            raise ValueError("noncanonical-host-inference-path")
+        return str(target)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+        raise LifecycleError(
+            "Der macOS-Hostpfad für die lokale Inferenz ist nicht sicher ermittelbar."
+        ) from exc
+
+
+def _bach_runtime_spec(
+    provider: RuntimeProvider,
+    components: list[dict[str, Any]],
+    workspace: Path,
+    manifest_path: Path,
+    host: str,
+    port: int,
+    *,
+    fetch_receipts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the explicit BACH GUI-server adapter for a workspace-local runtime."""
+    if provider.id != "bach" or provider.entrypoints.get("service") not in {
+        "gui.server", "python -m gui.server",
+    }:
+        raise LifecycleError(
+            "Der BACH-Laufzeitanbieter muss `bach` sein und den Service `gui.server` deklarieren."
+        )
+    if host != "127.0.0.1":
+        raise LifecycleError("Der BACH-OCEAN-Adapter bindet ausschließlich an 127.0.0.1.")
+    provider_components = [item for item in components if item.get("ref") == "module:bach"]
+    if len(provider_components) != 1:
+        raise LifecycleError("Der BACH-Laufzeitanbieter ist nicht eindeutig an die Komposition gebunden.")
+    try:
+        bound_provider = bound_module_dir(provider_components[0], "bach", workspace / "modules")
+    except ValueError as exc:
+        raise LifecycleError("Der BACH-Laufzeitanbieter liegt nicht gebunden im Workspace.") from exc
+    if bound_provider != provider.local_path:
+        raise LifecycleError("Der BACH-Laufzeitpfad weicht vom gebundenen Modulpfad ab.")
+    binding = (provider_components[0].get("detail") or {}).get("binding")
+    if not isinstance(binding, dict):
+        raise LifecycleError("Der BACH-Laufzeitanbieter besitzt keine v2-Provider-Bindung.")
+    try:
+        proof = verify_bound_provider(bound_provider, binding)
+    except FetchError as exc:
+        raise LifecycleError("Der BACH-Provider-Pin ist lokal nicht mehr verifizierbar.") from exc
+    if proof != binding.get("verification") or binding.get("provider_verified") is not True:
+        raise LifecycleError("Der BACH-Provider stimmt nicht mit seinem gespeicherten Verifikationsbeleg überein.")
+    with_control = "bach.control.local" in (proof.get("verified_provides") or [])
+    system_root = bound_provider / "system"
+    server_module = system_root / "gui" / "server.py"
+    if not server_module.is_file():
+        raise LifecycleError(f"BACH-GUI-Service fehlt unter {server_module}.")
+    kit_manifest_path = system_root / "gui" / "kit_manifest.json"
+    try:
+        kit_manifest = json.loads(kit_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LifecycleError("BACH hat keinen lesbaren Pin für sein gemeinsames GUI-Kit.") from exc
+    if not isinstance(kit_manifest, dict):
+        raise LifecycleError("BACH-GUI-Kit-Pin ist kein JSON-Objekt.")
+    kit_commit = kit_manifest.get("pinned_source_commit")
+    kit_archive_sha256 = kit_manifest.get("release_archive_sha256")
+    kit_version = kit_manifest.get("version")
+    kit_page_count = kit_manifest.get("expected_page_count")
+    kit_archive = kit_manifest.get("release_archive")
+    if (
+        kit_manifest.get("schema") != "ellmos-system-gui.kit-manifest.v1"
+        or kit_manifest.get("dist_manifest_schema") != "ellmos-system-gui.dist.v1"
+        or not isinstance(kit_commit, str) or len(kit_commit) != 40
+        or any(char not in "0123456789abcdef" for char in kit_commit)
+        or not isinstance(kit_archive_sha256, str) or len(kit_archive_sha256) != 64
+        or any(char not in "0123456789abcdef" for char in kit_archive_sha256)
+        or not isinstance(kit_version, str) or not kit_version
+        or isinstance(kit_page_count, bool) or not isinstance(kit_page_count, int) or kit_page_count < 1
+        or not isinstance(kit_archive, str) or Path(kit_archive).name != kit_archive or not kit_archive.endswith(".zip")
+    ):
+        raise LifecycleError("BACH-GUI-Kit-Pin ist unvollständig oder ungültig.")
+
+    gui_components = [
+        item for item in components
+        if item.get("kind") == "module"
+        and item.get("status") == "resolved"
+        and "shared-gui.host" in ((item.get("detail") or {}).get("provides") or [])
+    ]
+    if len(gui_components) != 1:
+        raise LifecycleError("BACH benötigt genau eine deklarierte gemeinsame GUI-Installation.")
+    gui_detail = gui_components[0].get("detail") or {}
+    if (
+        kit_commit != gui_detail.get("source_commit")
+        or kit_archive_sha256 != gui_detail.get("archive_sha256")
+    ):
+        raise LifecycleError("BACH-GUI-Kit-Pin und OCEAN-GUI-Archiv-Pin stimmen nicht überein.")
+    try:
+        if gui_components[0].get("ref") != "module:ellmos-system-gui":
+            raise ValueError("unexpected shared GUI module ref")
+        gui_root = bound_module_dir(gui_components[0], "ellmos-system-gui", workspace / "modules")
+        if str(gui_root) != gui_detail.get("local_path"):
+            raise ValueError("shared GUI path does not match composition binding")
+        verified_gui = verify_installed_gui(
+            gui_root,
+            gui_detail["source_commit"],
+            gui_detail["archive_sha256"],
+        )
+    except (GuiReleaseError, KeyError, TypeError, ValueError) as exc:
+        raise LifecycleError("Die gemeinsame GUI-Installation ist nicht verifizierbar.") from exc
+    if not verified_gui.installed_verified or not (gui_root / "dist").is_dir():
+        raise LifecycleError("Die verifizierte gemeinsame GUI-Distribution fehlt.")
+
+    try:
+        workspace_root = workspace.resolve(strict=True)
+    except OSError as exc:
+        raise LifecycleError("BACH benötigt einen vorhandenen Workspace.") from exc
+    if not workspace_root.is_dir():
+        raise LifecycleError("BACH benötigt einen vorhandenen Workspace-Ordner.")
+    # Activated OCEAN skills are workspace-owned sources. Keep the existing
+    # BACH user-skill root (under isolated HOME) and add only this canonical,
+    # non-redirected workspace directory as a read source.
+    workspace_skills_root = _workspace_owned_path(
+        workspace_root, workspace_root / "skills", "BACH workspace skills",
+    )
+    import_roots = _bach_import_roots(system_root, workspace_root, components, fetch_receipts)
+    lock_scanner = _bach_lock_scanner_path(workspace_root, components, fetch_receipts)
+    state_root = workspace_root / "state"
+    home_root = state_root / "home"
+    local_root = state_root / "local"
+    data_root = state_root / "data"
+    catalog_root = data_root / "catalog"
+    runtime_root = state_root / "runtime"
+    temp_root = state_root / "tmp"
+    modules_root = catalog_root / "modules"
+    repos_root = catalog_root / "repos"
+    skills_repo_root = catalog_root / "skills"
+    owned_paths = {
+        "state": state_root,
+        "profile": home_root,
+        "roaming profile": home_root / "AppData" / "Roaming",
+        "local profile": home_root / "AppData" / "Local",
+        "XDG config": home_root / ".config",
+        "XDG data": home_root / ".local" / "share",
+        "XDG cache": home_root / ".cache",
+        "local data": local_root,
+        "BACH data": data_root,
+        "BACH database": data_root / "bach.db",
+        "BACH backups": data_root / "backups",
+        "BACH slots": data_root / "slots_config.json",
+        "BACH catalog": catalog_root,
+        "module catalog": modules_root,
+        "skill catalog": skills_repo_root / "registry" / "components.json",
+        "GitHubbot catalog": catalog_root / "githubbot" / "config",
+        "sync catalog": catalog_root / "sync",
+        "repository catalog": repos_root,
+        "runtime data": runtime_root,
+        "temporary files": temp_root,
+        "OneDrive fallback sentinel": state_root / "onedrive-empty",
+    }
+    for label, path in owned_paths.items():
+        _workspace_owned_path(workspace_root, path, label)
+    runtime_env = {
+        # BACH has several legacy Path.home() consumers. Pin all user-state
+        # roots into this composition so the adapter cannot fall back to the
+        # operator's home or OneDrive configuration.
+        "HOME": str(home_root),
+        "USERPROFILE": str(home_root),
+        "HOMEDRIVE": str(home_root.drive),
+        "HOMEPATH": str(home_root)[len(home_root.drive):],
+        "APPDATA": str(home_root / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(home_root / "AppData" / "Local"),
+        "XDG_CONFIG_HOME": str(home_root / ".config"),
+        "XDG_DATA_HOME": str(home_root / ".local" / "share"),
+        "XDG_CACHE_HOME": str(home_root / ".cache"),
+        "OneDrive": str(state_root / "onedrive-empty"),
+        "TEMP": str(temp_root),
+        "TMP": str(temp_root),
+        "TMPDIR": str(temp_root),
+        "ELLMOS_MODULES_ROOT": str(modules_root),
+        "ELLMOS_SKILLS_REPO": str(skills_repo_root),
+        "REPOS_ROOT": str(repos_root),
+        "PYTHONPATH": os.pathsep.join(import_roots),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
+        # This provider is a workspace-owned standalone runtime. BACH's
+        # native task client requires this explicit mode before it permits
+        # local task acquisition; inherit_env=False prevents ambient role
+        # settings from selecting another authority.
+        "BACH_MODE": "isolated",
+        "BACH_DB": str((data_root / "bach.db").resolve(strict=False)),
+        "BACH_DATA_DIR": str(data_root),
+        "BACH_RUNTIME_DIR": str(runtime_root),
+        "BACH_LOCAL_DIR": str(local_root),
+        "BACH_BACKUPS_DIR": str(data_root / "backups"),
+        "BACH_SLOTS_CONFIG_PATH": str(data_root / "slots_config.json"),
+        "BACH_CATALOG_AI_ROOT": str(catalog_root),
+        "BACH_SKILLS_ROOTS": json.dumps([str(workspace_skills_root)]),
+        "BACH_OCEAN_INSTALL_WORKSPACE": str(workspace_root),
+        "BACH_OCEAN_CODE_ROOT": str(Path(__file__).resolve().parents[1]),
+        "BACH_CATALOG_SKILLS_REGISTRY": str(catalog_root / "skills" / "registry" / "components.json"),
+        "BACH_CATALOG_GITHUBBOT_CONFIG": str(catalog_root / "githubbot" / "config"),
+        "BACH_CATALOG_SYNC_ROOT": str(catalog_root / "sync"),
+        "BACH_ALLOW_ONEDRIVE_DB_FALLBACK": "0",
+        "BACH_IDLE_WORKER": "0",
+        "BACH_CONTROL_HOST": "127.0.0.1",
+        "BACH_CONTROL_PORT": "0",
+        "BACH_CONTROL_ALLOW_REMOTE": "0",
+        "ELLMOS_SYSTEM_GUI_DIST": str((gui_root / "dist").resolve(strict=False)),
+    }
+    if lock_scanner is not None:
+        runtime_env["BACH_HARVEST_LOCK_SCAN"] = lock_scanner
+    host_inference_dir = _bach_host_inference_dir()
+    if host_inference_dir is not None:
+        runtime_env["BACH_HOST_INFERENCE_DIR"] = host_inference_dir
+    # POSIX virtual environments use a symlink beside pyvenv.cfg. Executing
+    # the link target directly loses the environment and its dependencies.
+    python_executable = Path(sys.executable).absolute()
+    if not python_executable.is_file():
+        raise LifecycleError("Der deklarierte BACH-Python-Interpreter ist keine erreichbare Datei.")
+    _validate_bach_dependencies(python_executable, workspace, runtime_env)
+    for path in (
+        home_root, local_root, data_root, data_root / "backups", catalog_root,
+        catalog_root / "skills" / "registry", catalog_root / "githubbot", catalog_root / "sync",
+        runtime_root, modules_root, repos_root, temp_root, state_root / "onedrive-empty",
+    ):
+        _workspace_owned_path(workspace_root, path, "BACH runtime directory")
+        path.mkdir(parents=True, exist_ok=True)
+        _workspace_owned_path(workspace_root, path, "BACH runtime directory")
+    if lock_scanner is not None:
+        lock_roots_file = _ensure_bach_lock_roots_file(
+            workspace_root, state_root, runtime_root, lock_scanner,
+        )
+        runtime_env["BACH_LOCK_ROOTS_FILE"] = str(lock_roots_file)
+    _bootstrap_bach_database(
+        python_executable=python_executable,
+        workspace_root=workspace_root,
+        system_root=system_root,
+        data_root=data_root,
+        runtime_env=runtime_env,
+    )
+    service = ["-m", "gui.server"]
+    if sys.flags.isolated:
+        # Embedded CPython ignores PYTHONPATH. Pass the verified import roots
+        # explicitly while keeping the same BACH module entry point.
+        service = [
+            "-c",
+            'import json, runpy, sys; sys.path[:0] = json.loads(sys.argv.pop(1)); '
+            'runpy.run_module("gui.server", run_name="__main__", alter_sys=True)',
+            json.dumps(import_roots),
+        ]
+    command = [str(python_executable), *service, "--host", host, "--port", str(port)]
+    if with_control:
+        command.append("--with-control")
+    base_url = f"http://127.0.0.1:{port}"
+    return {
+        "runtime_id": provider.id,
+        "inherit_env": False,
+        "command": command,
+        "cwd": str(workspace.resolve(strict=False)),
+        "env": runtime_env,
+        "bind": {"host": host, "port": port},
+        "runtime_url": base_url,
+        "health_url": f"{base_url}/api/health",
+    }
+
+
+def _bootstrap_bach_database(
+    *,
+    python_executable: Path,
+    workspace_root: Path,
+    system_root: Path,
+    data_root: Path,
+    runtime_env: dict[str, str],
+) -> bool:
+    """Atomically create only a missing, workspace-owned BACH database.
+
+    App.db owns BACH's schema and migration initialization. Run it in the
+    provider's isolated interpreter against a same-volume staging path, then
+    publish with a no-replace hard link. A new workspace starts without any
+    repository authority. Record that fact before publishing its database so
+    explicit result-only tasks can use BACH's existing admission checks.
+    Existing databases and repository registries are never overwritten.
+    """
+    final_path = _workspace_owned_path(workspace_root, data_root / "bach.db", "BACH database")
+    try:
+        existing_mode = final_path.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(existing_mode):
+            raise LifecycleError("Der vorhandene BACH-Datenbankpfad ist keine reguläre Datei.")
+        return False
+
+    staging_dir: Path | None = None
+    published = False
+    new_registry: tuple[Path, Path] | None = None
+    try:
+        staging_dir = Path(tempfile.mkdtemp(prefix=".bach-db-bootstrap-", dir=data_root))
+        _workspace_owned_path(workspace_root, staging_dir, "BACH-Datenbank-Staging")
+        staged_path = staging_dir / "bach.db"
+        _workspace_owned_path(workspace_root, staged_path, "BACH-Datenbank-Staging")
+        bootstrap_env = dict(runtime_env)
+        bootstrap_env["PYTHONPATH"] = str(system_root.resolve(strict=True))
+        bootstrap_env["BACH_DB"] = str(staged_path)
+        bootstrap_code = r"""
+import socket
+def _deny_network(*args, **kwargs):
+    raise RuntimeError("network_disabled_during_bach_db_bootstrap")
+socket.socket.connect = _deny_network
+socket.socket.connect_ex = _deny_network
+socket.create_connection = _deny_network
+from pathlib import Path
+import sqlite3
+import sys
+system = Path(sys.argv[1])
+sys.path.insert(0, str(system))
+from core.app import App
+app = App(base_path=system)
+db = app.db
+with db.connect() as conn:
+    result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if result and result[0]:
+        raise RuntimeError("database_checkpoint_busy")
+    mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+    if not mode or mode[0].lower() != "delete":
+        raise RuntimeError("database_journal_not_quiescent")
+uri = Path(db.db_path).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True) as conn:
+    check = conn.execute("PRAGMA quick_check").fetchone()
+    if not check or check[0] != "ok":
+        raise RuntimeError("database_quick_check_failed")
+    table_count = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+    if table_count < 1:
+        raise RuntimeError("database_schema_missing")
+    migration_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_migrations'").fetchone()
+    if not migration_table or conn.execute("SELECT COUNT(*) FROM _migrations").fetchone()[0] < 1:
+        raise RuntimeError("database_migration_baseline_missing")
+"""
+        bootstrap_timeout = 60
+        try:
+            proc = subprocess.run(
+                [str(python_executable), "-c", bootstrap_code, str(system_root)],
+                cwd=workspace_root,
+                env=_child_environment({"inherit_env": False, "env": bootstrap_env}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=bootstrap_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise LifecycleError(
+                f"Die isolierte BACH-Erstinitialisierung hat das Zeitlimit von {bootstrap_timeout} Sekunden überschritten."
+            ) from exc
+        except OSError as exc:
+            detail = ""
+            winerror = getattr(exc, "winerror", None)
+            if isinstance(winerror, int):
+                detail = f" (Windows-Fehler {winerror})"
+            elif isinstance(exc.errno, int):
+                detail = f" (Systemfehler {exc.errno})"
+            raise LifecycleError(
+                f"Bei der isolierten BACH-Erstinitialisierung ist ein Betriebssystemfehler aufgetreten{detail}."
+            ) from exc
+        if proc.returncode != 0:
+            diagnostic = (proc.stderr.strip() or proc.stdout.strip() or "Initialisierung fehlgeschlagen")[:1000]
+            raise LifecycleError(f"Die isolierte BACH-Erstinitialisierung ist fehlgeschlagen ({diagnostic}).")
+        if not staged_path.is_file() or staged_path.stat().st_size == 0:
+            raise LifecycleError("Die isolierte BACH-Erstinitialisierung hat keine vollständige Datenbank erzeugt.")
+        _workspace_owned_path(workspace_root, staging_dir, "BACH-Datenbank-Staging")
+        _workspace_owned_path(workspace_root, staged_path, "BACH-Datenbank-Staging")
+        for sidecar in (Path(f"{staged_path}-wal"), Path(f"{staged_path}-shm"), Path(f"{staged_path}-journal")):
+            if sidecar.exists():
+                raise LifecycleError("Die isolierte BACH-Datenbank besitzt noch offene SQLite-Seitendateien.")
+        _workspace_owned_path(workspace_root, final_path, "BACH database")
+        if runtime_env.get("BACH_MODE") == "isolated":
+            if final_path.exists():
+                raise LifecycleError("Die BACH-Datenbank wurde während der Erstinitialisierung anderweitig angelegt.")
+            new_registry = _publish_empty_bach_worker_registry(workspace_root, staging_dir, runtime_env)
+        try:
+            os.link(staged_path, final_path)
+        except FileExistsError:
+            raise LifecycleError("Die BACH-Datenbank wurde während der Erstinitialisierung anderweitig angelegt.")
+        except OSError as exc:
+            raise LifecycleError("Die neue BACH-Datenbank konnte nicht atomar ohne Überschreiben veröffentlicht werden.") from exc
+        published = True
+    except BaseException:
+        if new_registry is not None and not published:
+            staged_registry, final_registry = new_registry
+            try:
+                database_committed = False
+                with contextlib.suppress(FileNotFoundError):
+                    database_committed = os.path.samestat(staged_path.stat(), final_path.lstat())
+                if not database_committed and os.path.samestat(staged_registry.stat(), final_registry.lstat()):
+                    final_registry.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                warnings.warn(
+                    "Die neue leere BACH-Repo-Registry konnte nach fehlgeschlagenem Erststart nicht bereinigt werden.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        if staging_dir is not None:
+            try:
+                shutil.rmtree(staging_dir)
+            except OSError:
+                warnings.warn(
+                    "Der fehlgeschlagene BACH-Erststart konnte sein temporäres Staging-Verzeichnis nicht vollständig bereinigen; der ursprüngliche Fehler bleibt maßgeblich.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        raise
+    if staging_dir is not None:
+        try:
+            shutil.rmtree(staging_dir)
+        except OSError as exc:
+            if published:
+                raise LifecycleError(
+                    "Die BACH-Datenbank wurde vollständig veröffentlicht, aber ihr temporäres Staging-Verzeichnis konnte nicht bereinigt werden."
+                ) from exc
+            raise LifecycleError("Das temporäre BACH-Datenbank-Staging konnte nicht bereinigt werden.") from exc
+    return published
+
+
+def _publish_empty_bach_worker_registry(
+    workspace: Path, staging_dir: Path, runtime_env: dict[str, str],
+) -> tuple[Path, Path] | None:
+    """Prepare BACH's private registry without enrolling repositories or tasks."""
+    home = _workspace_owned_path(workspace, workspace / "state" / "home", "BACH-Profil")
+    if any(runtime_env.get(key) != str(home) for key in ("HOME", "USERPROFILE")):
+        raise LifecycleError("Die BACH-Repo-Registry ist nicht an das isolierte Profil gebunden.")
+    directory = _workspace_owned_path(workspace, home / ".bach", "BACH-Repo-Registry")
+    registry = _workspace_owned_path(workspace, directory / "worker_repo_registry.v1.json", "BACH-Repo-Registry")
+    if registry.exists():
+        return None
+    try:
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            if os.name == "nt":
+                _restrict_to_current_user_windows(directory)
+        _workspace_owned_path(workspace, registry, "BACH-Repo-Registry")
+        info = directory.stat()
+        if not stat.S_ISDIR(info.st_mode) or (
+            os.name != "nt" and (info.st_mode & 0o077 or info.st_uid != os.getuid())
+        ):
+            raise LifecycleError("Das lokale Verzeichnis der BACH-Repo-Registry ist nicht eigentümergeschützt.")
+        staged = staging_dir / registry.name
+        _write_json_private(staged, {"schema": "bach.worker-repo-registry.v1", "repositories": {}, "tasks": {}})
+        try:
+            os.link(staged, registry)
+        except FileExistsError:
+            return None
+    except OSError as exc:
+        raise LifecycleError("Die leere BACH-Repo-Registry konnte nicht ohne Überschreiben angelegt werden.") from exc
+    return staged, registry
+
+
+def _workspace_owned_path(workspace_root: Path, path: Path, label: str) -> Path:
+    """Reject BACH state paths that escape or redirect away from its workspace."""
+    workspace_root = Path(workspace_root).resolve(strict=True)
+    path = Path(path)
+    resolved = path.resolve(strict=False)
+    try:
+        resolved.relative_to(workspace_root)
+    except ValueError as exc:
+        raise LifecycleError(f"Der BACH-Pfad für {label} liegt außerhalb des isolierten Workspace.") from exc
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(path)):
+        raise LifecycleError(f"Der BACH-Pfad für {label} enthält einen Link oder eine Umleitung.")
+    return resolved
+
+
+def _publish_bach_module_catalog(workspace: Path, catalog: dict[str, Any]) -> Path:
+    """Atomically publish the selected public catalog inside BACH's workspace root."""
+    workspace_path = Path(workspace)
+    if not workspace_path.is_absolute():
+        workspace_path = TOOLS_DIR.parent / workspace_path
+    try:
+        workspace_root = workspace_path.resolve(strict=True)
+    except OSError as exc:
+        raise LifecycleError("Der ausdrücklich angegebene OCEAN-Workspace fehlt.") from exc
+    if not workspace_root.is_dir():
+        raise LifecycleError("Der ausdrücklich angegebene OCEAN-Workspace ist kein Verzeichnis.")
+    state_root = _workspace_owned_path(workspace_root, workspace_root / "state", "BACH state")
+    catalog_root = _workspace_owned_path(workspace_root, state_root / "data" / "catalog", "BACH catalog")
+    module_root = _workspace_owned_path(workspace_root, catalog_root / ".MODULES", "BACH module catalog")
+    module_root.mkdir(parents=True, exist_ok=True)
+    _workspace_owned_path(workspace_root, module_root, "BACH module catalog")
+    destination = _workspace_owned_path(
+        workspace_root, module_root / "modules.catalog.json", "BACH module catalog file",
+    )
+    _write_json_atomic(destination, catalog)
+    _workspace_owned_path(workspace_root, destination, "BACH module catalog file")
+    return destination
+
+
+def _run_transaction_with_catalog_capture(
+    *,
+    modules_catalog: Path,
+    transaction_options: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Resolve from one captured catalog snapshot and return its source data and digest."""
+    selected_path = Path(modules_catalog)
+    if not selected_path.is_absolute():
+        # run_transaction executes the CLI from the Open Ocean project root.
+        selected_path = TOOLS_DIR.parent / selected_path
+    try:
+        _raw, parsed, source_digest = capture_selected_catalog(selected_path)
+        staged_bytes = transaction_catalog_bytes(parsed, selected_path)
+    except CatalogHandoffError as exc:
+        raise LifecycleError(f"Der ausgewählte Modulkatalog ist nicht sicher übergebbar: {exc}") from exc
+
+    # Keep the transaction's existing no-workspace-writes guarantee for a failed preflight.
+    try:
+        with tempfile.TemporaryDirectory(prefix=".ocean-catalog-capture-") as temporary_dir:
+            transaction_catalog = Path(temporary_dir) / "modules.catalog.json"
+            transaction_catalog.write_bytes(staged_bytes)
+            transaction = run_transaction(
+                **{**transaction_options, "modules_catalog": transaction_catalog},
+            )
+            if transaction_catalog.read_bytes() != staged_bytes:
+                raise LifecycleError("Die erfasste Modulkatalog-Kopie änderte sich während der Transaktion.")
+    except OSError as exc:
+        raise LifecycleError("Die erfasste Modulkatalog-Kopie konnte nicht verarbeitet werden.") from exc
+    return transaction, parsed, source_digest
+
+
+def _validate_bach_dependencies(python_executable: Path, workspace: Path, runtime_env: dict[str, str]) -> None:
+    """Fail before launch if the isolated BACH interpreter lacks its web-server dependencies."""
+    try:
+        proc = subprocess.run(
+            [str(python_executable), "-c", "import fastapi, httpx, uvicorn"],
+            cwd=workspace,
+            env=_child_environment({"inherit_env": False, "env": runtime_env}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LifecycleError("Der isolierte BACH-Python-Interpreter ist nicht ausführbar.") from exc
+    if proc.returncode != 0:
+        diagnostic = (proc.stderr.strip() or proc.stdout.strip() or "Importprüfung fehlgeschlagen")[:1000]
+        raise LifecycleError(
+            "BACH kann nicht starten: der deklarierte Workspace-Python benötigt installierte, "
+            f"geprüfte FastAPI-/HTTPX-/Uvicorn-Abhängigkeiten ({diagnostic})."
+        )
+
+
+def _runtime_spec_for_provider(
+    provider: RuntimeProvider,
+    components: list[dict[str, Any]],
+    workspace: Path,
+    manifest_path: Path,
+    host: str,
+    port: int,
+    *,
+    fetch_receipts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if provider.id == "ellmos-core":
+        return _ellmos_core_runtime_spec(provider, components, workspace, manifest_path, host, port)
+    if provider.id == "bach":
+        return _bach_runtime_spec(
+            provider, components, workspace, manifest_path, host, port, fetch_receipts=fetch_receipts,
+        )
+    raise LifecycleError(f"Für runtime.host {provider.id!r} ist noch kein OCEAN-Laufzeitadapter registriert.")
+
+
+def _read_json(path: Path, *, missing: dict[str, Any] | None = None) -> dict[str, Any]:
     for attempt in range(JSON_READ_ATTEMPTS):
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
@@ -499,12 +1470,36 @@ def _read_json(path: Path) -> dict[str, Any]:
             # Retry only that transient condition; all other read/JSON failures stay closed.
             time.sleep(JSON_READ_RETRY_SECONDS)
         except (OSError, json.JSONDecodeError) as exc:
+            if missing is not None and isinstance(exc, FileNotFoundError):
+                return missing
             raise LifecycleError(
                 f"Lokaler OCEAN-Status ist nicht lesbar: {path}: {exc}", exit_code=3
             ) from exc
     if not isinstance(value, dict):
         raise LifecycleError(f"Lokaler OCEAN-Status ist kein JSON-Objekt: {path}", exit_code=3)
     return value
+
+
+def _read_json_snapshot(path: Path) -> tuple[dict[str, Any], bytes]:
+    """Read JSON and the exact bytes that its consumers will bind to."""
+    for attempt in range(JSON_READ_ATTEMPTS):
+        try:
+            raw = path.read_bytes()
+            value = json.loads(raw.decode("utf-8"))
+            break
+        except PermissionError as exc:
+            if attempt == JSON_READ_ATTEMPTS - 1:
+                raise LifecycleError(
+                    f"Lokaler OCEAN-Status ist nicht lesbar: {path}: {exc}", exit_code=3
+                ) from exc
+            time.sleep(JSON_READ_RETRY_SECONDS)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise LifecycleError(
+                f"Lokaler OCEAN-Status ist nicht lesbar: {path}: {exc}", exit_code=3
+            ) from exc
+    if not isinstance(value, dict):
+        raise LifecycleError(f"Lokaler OCEAN-Status ist kein JSON-Objekt: {path}", exit_code=3)
+    return value, raw
 
 
 def _control_request(state: dict[str, Any], action: str, timeout: float = 2.0) -> dict[str, Any]:
@@ -529,7 +1524,7 @@ def _health(health_url: str, timeout: float = 1.0) -> bool:
     try:
         with urllib.request.urlopen(health_url, timeout=timeout) as response:
             return response.status == 200
-    except (OSError, urllib.error.URLError, urllib.error.HTTPError):
+    except (OSError, urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException):
         return False
 
 
@@ -671,6 +1666,8 @@ def start_runtime(
     host: str,
     port: int,
     startup_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+    install_binding: dict[str, Any] | None = None,
+    fetch_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Spawn the supervisor under the workspace start lock (see ``_start_lock``)."""
     # A non-positive or non-finite startup_timeout (0, negative, NaN, +-inf)
@@ -696,6 +1693,8 @@ def start_runtime(
             host=host,
             port=port,
             startup_timeout=startup_timeout,
+            install_binding=install_binding,
+            fetch_receipts=fetch_receipts,
         )
 
 
@@ -737,19 +1736,26 @@ def _start_runtime_locked(
     host: str,
     port: int,
     startup_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+    install_binding: dict[str, Any] | None = None,
+    fetch_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     _assert_runtime_start_available(workspace, host=host, port=port)
     state_path = workspace / RUNTIME_STATE
 
-    launch = _ellmos_core_runtime_spec(provider, components, workspace, manifest_path, host, port)
+    launch = _runtime_spec_for_provider(
+        provider, components, workspace, manifest_path, host, port, fetch_receipts=fetch_receipts,
+    )
     token = secrets.token_urlsafe(32)
     spec = {
         "schema": "ellmos.open-ocean-runtime-spec.v1",
         "instance_id": str(uuid.uuid4()),
         **launch,
+        "bind": launch.get("bind", {"host": host, "port": port}),
         "state_path": str(state_path.resolve(strict=False)),
         "log_path": str((workspace / "logs" / "runtime.log").resolve(strict=False)),
     }
+    if install_binding is not None:
+        spec["install_binding"] = install_binding
     # The bearer token used to be written into the spec file too, but nothing
     # else ever reads it from there -- only the supervisor we are about to
     # spawn, and only once, right after start. Handing it over as an env var
@@ -922,21 +1928,26 @@ def up_from_paths(
     gui_archive_sha256: str | None = None,
     policy_registry: Path | None = None,
     lock_cache: Path | None = None,
+    desktop_package_identity: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     lock_cache = _validated_host_lock_cache(lock_cache)
     if lock_cache is not None and gui_archive is None:
         raise LifecycleError("Lock-Cache-Bindung benötigt ein gemeinsames GUI-Release.", exit_code=3)
     _assert_runtime_start_available(workspace, host=host, port=port)
-    transaction = run_transaction(
-        bundles_root=bundles_root,
-        system_manifest=system_manifest,
+    transaction, selected_catalog, selected_catalog_sha256 = _run_transaction_with_catalog_capture(
         modules_catalog=modules_catalog,
-        skills_registry=skills_registry,
-        workspace=workspace,
-        component_bindings=component_bindings,
-        source_pins=source_pins,
-        apply=True,
-        gui_archive=gui_archive, gui_source_commit=gui_source_commit, gui_archive_sha256=gui_archive_sha256,
+        transaction_options={
+            "bundles_root": bundles_root,
+            "system_manifest": system_manifest,
+            "skills_registry": skills_registry,
+            "workspace": workspace,
+            "component_bindings": component_bindings,
+            "source_pins": source_pins,
+            "apply": True,
+            "gui_archive": gui_archive,
+            "gui_source_commit": gui_source_commit,
+            "gui_archive_sha256": gui_archive_sha256,
+        },
     )
     plan = lifecycle_plan(transaction)
     provider = select_runtime_provider(transaction["components"])
@@ -945,10 +1956,21 @@ def up_from_paths(
         "schema": "ellmos.open-ocean-install-state.v1",
         "recorded_at": _now(),
         "workspace": str(workspace.resolve(strict=False)),
+        "binding": new_install_binding(),
+        "runtime_launch": {"host": host, "port": port},
         "plan": plan,
         "projection": {"manifest": str(manifest_path), "lock": str(lock_path)},
     }
+    if desktop_package_identity is not None:
+        if (
+            desktop_package_identity.get("schema") != "ellmos.ocean-desktop-package.v1"
+            or not re.fullmatch(r"[0-9a-f]{64}", desktop_package_identity.get("fingerprint", ""))
+        ):
+            raise LifecycleError("Die Ocean-Desktop-Paketidentität ist ungültig.", exit_code=3)
+        install["desktop_package"] = dict(desktop_package_identity)
     _write_json_atomic(workspace / INSTALL_STATE, install)
+    install_bytes = (workspace / INSTALL_STATE).read_bytes()
+    runtime_binding = binding_for_runtime(install, install_bytes, workspace)
     if gui_archive:
         # Local host configuration, never part of the portable GUI distribution.
         plan_paths = {"bundles_root": str(bundles_root), "system_manifest": str(system_manifest),
@@ -961,6 +1983,12 @@ def up_from_paths(
         )
         _write_json_private(workspace / "ocean.gui-bridge.json", bridge_config)
     _assert_composition_complete(plan, workspace)
+    if provider.id == "bach":
+        try:
+            public_catalog = public_catalog_snapshot(selected_catalog, selected_catalog_sha256)
+        except CatalogHandoffError as exc:
+            raise LifecycleError(f"Der ausgewählte Modulkatalog ist nicht sicher übergebbar: {exc}") from exc
+        _publish_bach_module_catalog(workspace, public_catalog)
     runtime_state = start_runtime(
         provider,
         transaction["components"],
@@ -969,6 +1997,8 @@ def up_from_paths(
         host=host,
         port=port,
         startup_timeout=health_timeout,
+        install_binding=runtime_binding,
+        fetch_receipts=transaction.get("fetch"),
     )
     return {
         "schema": "ellmos.open-ocean-lifecycle-up.v1",
@@ -978,6 +2008,7 @@ def up_from_paths(
             "id": provider.id,
             "status": runtime_state["status"],
             "url": runtime_state["runtime_url"],
+            "instance_id": runtime_state["instance_id"],
             "health": "ok",
         },
         "workspace": str(workspace.resolve(strict=False)),
@@ -992,7 +2023,33 @@ def start_installed_runtime(
     health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
 ) -> dict[str, Any]:
     """Start a verified installed snapshot without consulting live recipe authority."""
-    install = _read_json(workspace / INSTALL_STATE)
+    return _start_installed_runtime_impl(workspace, host=host, port=port, health_timeout=health_timeout)
+
+
+def _start_installed_runtime_locked(
+    workspace: Path,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+) -> dict[str, Any]:
+    """Start an installed snapshot while the caller owns ``_start_lock``."""
+    return _start_installed_runtime_impl(
+        workspace, host=host, port=port, health_timeout=health_timeout, _lock_owned=True,
+    )
+
+
+def _start_installed_runtime_impl(
+    workspace: Path,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    health_timeout: float = DEFAULT_HEALTH_TIMEOUT,
+    _lock_owned: bool = False,
+) -> dict[str, Any]:
+    """Shared start logic; update transactions may already hold the workspace lock."""
+    install_path = workspace / INSTALL_STATE
+    install, install_bytes = _read_json_snapshot(install_path)
     if install.get("schema") != "ellmos.open-ocean-install-state.v1":
         raise LifecycleError("Die Sandbox enthält keinen unterstützten OCEAN-Installationsstand.", exit_code=3)
     plan = install.get("plan") or {}
@@ -1001,10 +2058,24 @@ def start_installed_runtime(
     if not isinstance(components, list):
         raise LifecycleError("Der installierte OCEAN-Stand enthält keine Komponentenauflösung.", exit_code=3)
 
-    previous_spec = _read_json(workspace / RUNTIME_SPEC)
+    install_binding = binding_for_runtime(install, install_bytes, workspace)
+    runtime_launch = install.get("runtime_launch")
+    readiness = plan.get("readiness") or {}
+    # An initial start can fail before the supervisor writes a runtime spec.
+    # Reuse the saved endpoint only from a complete, locally bound installation.
+    recovery_spec = None
+    if (
+        install_binding is not None
+        and isinstance(runtime_launch, dict)
+        and readiness.get("full_composition") is True
+        and not readiness.get("required_components_missing")
+    ):
+        recovery_spec = {"bind": runtime_launch}
+    previous_spec = _read_json(workspace / RUNTIME_SPEC, missing=recovery_spec)
     previous_env = previous_spec.get("env") or {}
-    selected_host = host or str(previous_env.get("ELLMOS_CORE_HOST") or "127.0.0.1")
-    raw_port = port if port is not None else previous_env.get("ELLMOS_CORE_PORT")
+    bind = previous_spec.get("bind") if isinstance(previous_spec.get("bind"), dict) else {}
+    selected_host = host or str(bind.get("host") or previous_env.get("ELLMOS_CORE_HOST") or "127.0.0.1")
+    raw_port = port if port is not None else (bind.get("port") or previous_env.get("ELLMOS_CORE_PORT"))
     try:
         selected_port = int(raw_port)
     except (TypeError, ValueError) as exc:
@@ -1036,7 +2107,8 @@ def start_installed_runtime(
     manifest_path = workspace / "sovereign.manifest.json"
     if not manifest_path.is_file():
         raise LifecycleError(f"Installierte Runtime-Projektion fehlt: {manifest_path}", exit_code=3)
-    runtime_state = start_runtime(
+    starter = _start_runtime_locked if _lock_owned else start_runtime
+    runtime_state = starter(
         provider,
         components,
         workspace,
@@ -1044,6 +2116,8 @@ def start_installed_runtime(
         host=selected_host,
         port=selected_port,
         startup_timeout=health_timeout,
+        install_binding=install_binding,
+        fetch_receipts=transaction.get("fetch"),
     )
     return {
         "schema": "ellmos.open-ocean-lifecycle-start.v1",
@@ -1051,6 +2125,7 @@ def start_installed_runtime(
             "id": provider.id,
             "status": runtime_state["status"],
             "url": runtime_state["runtime_url"],
+            "instance_id": runtime_state["instance_id"],
             "health": "ok",
         },
         "workspace": str(workspace.resolve(strict=False)),
@@ -1060,7 +2135,7 @@ def start_installed_runtime(
 
 def status_for_workspace(workspace: Path) -> dict[str, Any]:
     install = _read_json(workspace / INSTALL_STATE)
-    runtime = _read_json(workspace / RUNTIME_STATE)
+    runtime = _read_json(workspace / RUNTIME_STATE, missing={})
     control_status = "stopped"
     if runtime.get("status") == "running":
         try:

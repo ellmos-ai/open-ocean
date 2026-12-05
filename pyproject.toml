@@ -30,7 +30,11 @@ classifiers = [
     "Topic :: System :: Systems Administration",
     "Topic :: Utilities",
 ]
-dependencies = ["cryptography>=41"]
+dependencies = [
+    "cryptography>=41",
+    # The resource core is its own package; the in-repo copy is test-only and not shipped.
+    "ocean-resources @ git+https://github.com/ellmos-ai/ocean-resources@v0.2.0 ; python_version >= '3.11'",
+]
 
 [project.optional-dependencies]
 resources = ["psutil>=5.9.6,<8"]
@@ -56,11 +60,10 @@ Security = "https://github.com/ellmos-ai/open-ocean/blob/main/SECURITY.md"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["tools*", "ocean_resources*"]
+include = ["tools*"]
 
 [tool.setuptools.package-data]
 tools = ["agent_library_expected_roles.json"]
-ocean_resources = ["manifest.json", "pipeline-catalog.json"]
 
 [tool.setuptools.data-files]
 "share/open-ocean" = ["SKILL.md"]

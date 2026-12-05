@@ -358,6 +358,62 @@ def test_bach_database_bootstrap_rejects_non_regular_existing_path(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    ("failure_kind", "diagnostic"),
+    [("timeout", "Zeitlimit von 60 Sekunden"), ("os_error", "Systemfehler 13"),
+     ("windows_error", "Windows-Fehler 193"), ("unknown_os_error", "Betriebssystemfehler")],
+)
+def test_bach_database_bootstrap_distinguishes_process_failures_and_allows_retry(
+    tmp_path, monkeypatch, failure_kind, diagnostic
+):
+    workspace = tmp_path / "workspace"
+    data_root = workspace / "state" / "data"
+    system_root = workspace / "modules" / "bach" / "system"
+    home = workspace / "state" / "home"
+    for path in (data_root, system_root, home):
+        path.mkdir(parents=True, exist_ok=True)
+    db_path = data_root / "bach.db"
+    registry = home / ".bach" / "worker_repo_registry.v1.json"
+    hidden_diagnostic = "secret fixture path"
+    if failure_kind == "timeout":
+        failure = subprocess.TimeoutExpired([hidden_diagnostic], 60)
+    elif failure_kind == "unknown_os_error":
+        failure = OSError(hidden_diagnostic)
+    else:
+        failure = OSError(13, hidden_diagnostic)
+        if failure_kind == "windows_error":
+            failure.winerror = 193
+
+    def fail_bootstrap(*args, **kwargs):
+        assert kwargs["timeout"] == 60
+        Path(kwargs["env"]["BACH_DB"]).write_bytes(b"incomplete local database")
+        raise failure
+
+    arguments = dict(python_executable=Path(sys.executable), workspace_root=workspace,
+                     system_root=system_root, data_root=data_root,
+                     runtime_env={"BACH_DB": str(db_path), "BACH_MODE": "isolated",
+                                  "HOME": str(home), "USERPROFILE": str(home)})
+    monkeypatch.setattr(lifecycle.subprocess, "run", fail_bootstrap)
+    with pytest.raises(LifecycleError, match=diagnostic) as caught:
+        lifecycle._bootstrap_bach_database(**arguments)
+    assert caught.value.__cause__ is failure
+    assert hidden_diagnostic not in str(caught.value)
+    assert not db_path.exists()
+    assert not registry.exists()
+    assert not list(data_root.glob(".bach-db-bootstrap-*"))
+
+    def valid_bootstrap(*args, **kwargs):
+        Path(kwargs["env"]["BACH_DB"]).write_bytes(b"fresh-staged-bach-db")
+        return subprocess.CompletedProcess(args[0], 0, "", "")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", valid_bootstrap)
+    monkeypatch.setattr(lifecycle, "_restrict_to_current_user_windows", lambda _path: None)
+    assert lifecycle._bootstrap_bach_database(**arguments) is True
+    assert db_path.read_bytes() == b"fresh-staged-bach-db"
+    assert json.loads(registry.read_text(encoding="utf-8"))["tasks"] == {}
+    assert not list(data_root.glob(".bach-db-bootstrap-*"))
+
+
 def test_bach_database_bootstrap_failure_cleans_staging_and_publishes_nothing(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     data_root = workspace / "state" / "data"

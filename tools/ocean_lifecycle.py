@@ -1109,6 +1109,7 @@ with sqlite3.connect(uri, uri=True) as conn:
     if not migration_table or conn.execute("SELECT COUNT(*) FROM _migrations").fetchone()[0] < 1:
         raise RuntimeError("database_migration_baseline_missing")
 """
+        bootstrap_timeout = 60
         try:
             proc = subprocess.run(
                 [str(python_executable), "-c", bootstrap_code, str(system_root)],
@@ -1118,10 +1119,22 @@ with sqlite3.connect(uri, uri=True) as conn:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=60,
+                timeout=bootstrap_timeout,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise LifecycleError("Die isolierte BACH-Erstinitialisierung ist fehlgeschlagen.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise LifecycleError(
+                f"Die isolierte BACH-Erstinitialisierung hat das Zeitlimit von {bootstrap_timeout} Sekunden überschritten."
+            ) from exc
+        except OSError as exc:
+            detail = ""
+            winerror = getattr(exc, "winerror", None)
+            if isinstance(winerror, int):
+                detail = f" (Windows-Fehler {winerror})"
+            elif isinstance(exc.errno, int):
+                detail = f" (Systemfehler {exc.errno})"
+            raise LifecycleError(
+                f"Bei der isolierten BACH-Erstinitialisierung ist ein Betriebssystemfehler aufgetreten{detail}."
+            ) from exc
         if proc.returncode != 0:
             diagnostic = (proc.stderr.strip() or proc.stdout.strip() or "Initialisierung fehlgeschlagen")[:1000]
             raise LifecycleError(f"Die isolierte BACH-Erstinitialisierung ist fehlgeschlagen ({diagnostic}).")

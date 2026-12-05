@@ -825,6 +825,7 @@ def test_missing_bach_web_dependencies_fail_before_runtime_launch(tmp_path):
     assert command[2] == "import fastapi, httpx, uvicorn"
 
 
+@pytest.mark.slow
 def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

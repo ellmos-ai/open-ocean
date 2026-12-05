@@ -159,9 +159,14 @@ jobs:
           --shard ${{ matrix.shard }}
 
   slow-tests:
-    name: Slow integration tests
+    name: Slow integration tests (${{ matrix.os }})
     timeout-minutes: 10
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest: the real runtime start must keep working on a fresh Mac (agenda A15, T-20261205-266430447)
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

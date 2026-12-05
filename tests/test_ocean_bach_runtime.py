@@ -44,7 +44,14 @@ class Handler(BaseHTTPRequestHandler):
   self.end_headers(); self.wfile.write(body)
  def log_message(self, *_): pass
 p=argparse.ArgumentParser(); p.add_argument('--host'); p.add_argument('--port', type=int)
-a=p.parse_args(); ThreadingHTTPServer((a.host,a.port), Handler).serve_forever()
+a=p.parse_args()
+# HTTPServer.server_bind resolves socket.getfqdn(host): 35 s per call on GitHub's macOS runners (measured 2026-12-05,
+# T-20261205-266430447), so the 10 s health window never saw this fixture. The name is unused; skip the lookup.
+class Server(ThreadingHTTPServer):
+ def server_bind(self):
+  import socketserver
+  socketserver.TCPServer.server_bind(self); self.server_name, self.server_port = self.server_address[:2]
+Server((a.host,a.port), Handler).serve_forever()
 """,
         encoding="utf-8",
     )

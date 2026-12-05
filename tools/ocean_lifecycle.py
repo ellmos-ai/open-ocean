@@ -643,24 +643,86 @@ def _bach_import_roots(
                 and item.get("status") == "resolved"]
     fetched = [item for item in (fetch_receipts or []) if item.get("ref") == "module:task-master"
                and item.get("action") == "fetched"]
-    if not selected or not fetched:
+    if selected and fetched:
+        if len(selected) != 1 or len(fetched) != 1:
+            raise LifecycleError("Task-Master ist nicht eindeutig an diese BACH-Komposition gebunden.")
+        try:
+            source = bound_module_dir(selected[0], "task-master", workspace / "modules")
+            detail = fetched[0]["detail"]
+            repository = selected[0]["detail"]["repository"]
+            proof = verify_fetched_workspace_module(source, workspace, "task-master", repository, detail["sha"])
+            if proof != detail.get("verification"):
+                raise ValueError("task-master-source-proof-mismatch")
+            for name in ("__init__.py", "worker_selection.py"):
+                packaged_file = source / "taskplan" / name
+                if packaged_file.resolve(strict=True) != packaged_file or not packaged_file.is_file():
+                    raise ValueError("invalid-taskplan-package-path")
+        except (OSError, ValueError, KeyError, TypeError, FetchError) as exc:
+            raise LifecycleError("Das komponierte Task-Master-Paket ist lokal nicht mehr verifizierbar.") from exc
+        roots.append(str(source))
+
+    hook_modules = (
+        ("module:WORKFLOWHOOKER", "WORKFLOWHOOKER", None, "workflowhooker", ("__init__.py", "cli.py")),
+        ("module:hook-master", "hook-master", "src", "hook_master", ("__init__.py",)),
+    )
+    selected = {
+        ref: [item for item in components if item.get("ref") == ref]
+        for ref, *_ in hook_modules
+    }
+    if any(len(items) > 1 for items in selected.values()):
+        raise LifecycleError("WorkflowHooker und hook-master sind nicht eindeutig an diese BACH-Komposition gebunden.")
+    if not all(selected.values()):
+        # A lone WorkflowHooker is a supported legacy composition. A lone
+        # hook-master is inert; neither half adds an import root.
         return roots
-    if len(selected) != 1 or len(fetched) != 1:
-        raise LifecycleError("Task-Master ist nicht eindeutig an diese BACH-Komposition gebunden.")
+
+    receipts = {
+        ref: [item for item in (fetch_receipts or []) if item.get("ref") == ref]
+        for ref, *_ in hook_modules
+    }
+    if any(len(items) != 1 for items in receipts.values()):
+        raise LifecycleError("WorkflowHooker und hook-master benötigen je genau einen frischen Fetch-Beleg.")
     try:
-        source = bound_module_dir(selected[0], "task-master", workspace / "modules")
-        detail = fetched[0]["detail"]
-        repository = selected[0]["detail"]["repository"]
-        proof = verify_fetched_workspace_module(source, workspace, "task-master", repository, detail["sha"])
-        if proof != detail.get("verification"):
-            raise ValueError("task-master-source-proof-mismatch")
-        for name in ("__init__.py", "worker_selection.py"):
-            packaged_file = source / "taskplan" / name
-            if packaged_file.resolve(strict=True) != packaged_file or not packaged_file.is_file():
-                raise ValueError("invalid-taskplan-package-path")
+        for ref, catalog_id, source_subdir, package_name, required_files in hook_modules:
+            component = selected[ref][0]
+            receipt = receipts[ref][0]
+            if (
+                component.get("kind") != "module"
+                or component.get("status") != "resolved"
+                or receipt.get("action") != "fetched"
+            ):
+                raise ValueError("hook-module-is-not-a-resolved-fresh-fetch")
+            component_detail = component["detail"]
+            receipt_detail = receipt["detail"]
+            repository = component_detail["repository"]
+            source = bound_module_dir(component, catalog_id, workspace / "modules")
+            proof = verify_fetched_workspace_module(
+                source, workspace, catalog_id, repository, receipt_detail["sha"],
+            )
+            if proof != receipt_detail.get("verification"):
+                raise ValueError("hook-module-source-proof-mismatch")
+            python_root = source if source_subdir is None else source / source_subdir
+            package_root = python_root / package_name
+            if (
+                python_root.is_symlink()
+                or python_root.resolve(strict=True) != python_root
+                or not python_root.is_dir()
+                or package_root.is_symlink()
+                or package_root.resolve(strict=True) != package_root
+                or not package_root.is_dir()
+            ):
+                raise ValueError("invalid-hook-module-package-root")
+            for name in required_files:
+                packaged_file = package_root / name
+                if (
+                    packaged_file.is_symlink()
+                    or packaged_file.resolve(strict=True) != packaged_file
+                    or not packaged_file.is_file()
+                ):
+                    raise ValueError("invalid-hook-module-package-file")
+            roots.append(str(python_root))
     except (OSError, ValueError, KeyError, TypeError, FetchError) as exc:
-        raise LifecycleError("Das komponierte Task-Master-Paket ist lokal nicht mehr verifizierbar.") from exc
-    roots.append(str(source))
+        raise LifecycleError("Das komponierte WorkflowHooker-/hook-master-Paar ist lokal nicht mehr verifizierbar.") from exc
     return roots
 
 

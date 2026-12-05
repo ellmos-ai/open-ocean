@@ -267,6 +267,52 @@ def test_bach_adapter_requires_declared_server_and_verified_shared_gui(
         _bach_runtime_spec(provider, components, workspace, workspace / "manifest.json", "0.0.0.0", 8123)
 
 
+def test_hook_import_pair_resolves_without_task_master(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    modules = workspace / "modules"
+    workflow = modules / "WORKFLOWHOOKER"
+    hook_master = modules / "hook-master"
+    (workflow / "workflowhooker").mkdir(parents=True)
+    (workflow / "workflowhooker" / "__init__.py").touch()
+    (workflow / "workflowhooker" / "cli.py").touch()
+    (hook_master / "src" / "hook_master").mkdir(parents=True)
+    (hook_master / "src" / "hook_master" / "__init__.py").touch()
+    repository_urls = {
+        "module:WORKFLOWHOOKER": "https://example.invalid/workflowhooker.git",
+        "module:hook-master": "https://example.invalid/hook-master.git",
+    }
+    components = [
+        {"ref": ref, "kind": "module", "status": "resolved", "detail": {
+            "catalog_id": catalog_id, "local_path": str(path), "repository": repository_urls[ref],
+        }}
+        for ref, catalog_id, path in (
+            ("module:WORKFLOWHOOKER", "WORKFLOWHOOKER", workflow),
+            ("module:hook-master", "hook-master", hook_master),
+        )
+    ]
+    proofs = {}
+    receipts = []
+    for ref, path, sha in (
+        ("module:WORKFLOWHOOKER", workflow, "a" * 40),
+        ("module:hook-master", hook_master, "b" * 40),
+    ):
+        proof = {"head": sha, "repository": repository_urls[ref], "workspace_path": str(path),
+                 "git_root": str(path), "clean": "true"}
+        proofs[ref] = proof
+        receipts.append({"ref": ref, "action": "fetched", "detail": {"sha": sha, "verification": proof}})
+
+    def verify(path, root, catalog_id, remote, sha):
+        ref = "module:WORKFLOWHOOKER" if catalog_id == "WORKFLOWHOOKER" else "module:hook-master"
+        assert root == workspace
+        assert remote == repository_urls[ref]
+        assert sha == proofs[ref]["head"]
+        assert path == (workflow if ref == "module:WORKFLOWHOOKER" else hook_master)
+        return proofs[ref]
+
+    monkeypatch.setattr(lifecycle, "verify_fetched_workspace_module", verify)
+    roots = lifecycle._bach_import_roots(tmp_path, workspace, components, receipts)
+    assert roots == [str(tmp_path), str(workflow), str(hook_master / "src")]
+
 def test_bach_state_paths_reject_workspace_symlink_escape(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

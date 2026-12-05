@@ -892,16 +892,24 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         "fetch": [fetch_receipt],
     }
     monkeypatch.setattr(lifecycle, "run_transaction", lambda **_kwargs: transaction)
-    up = up_from_paths(
-        bundles_root=workspace / "bundles",
-        system_manifest=workspace / "system.json",
-        modules_catalog=modules_catalog,
-        skills_registry=workspace / "skills.json",
-        workspace=workspace,
-        host="127.0.0.1",
-        port=port,
-        health_timeout=10,
-    )
+    try:
+        up = up_from_paths(
+            bundles_root=workspace / "bundles",
+            system_manifest=workspace / "system.json",
+            modules_catalog=modules_catalog,
+            skills_registry=workspace / "skills.json",
+            workspace=workspace,
+            host="127.0.0.1",
+            port=port,
+            health_timeout=10,
+        )
+    except LifecycleError:
+        # A failed start otherwise only names the log paths, which vanish with the CI runner.
+        for name in ("supervisor.log", "runtime.log"):
+            log = workspace / "logs" / name
+            print(f"--- {name} ---\n" + (log.read_text(encoding="utf-8", errors="replace")[-4000:]
+                                       if log.is_file() else "<missing>"))
+        raise
     try:
         spec = json.loads((workspace / "ocean.runtime-spec.json").read_text(encoding="utf-8"))
         assert up["runtime"]["id"] == "bach"

@@ -25,6 +25,10 @@ def validated_host_id(hostname: str | None = None) -> str | None:
     if not isinstance(candidate, str):
         return None
     candidate = candidate.strip()
+    # macOS reports "<LocalHostName>.local" unless HostName is set; the mDNS
+    # suffix is not part of the stable host label. Real FQDNs stay rejected.
+    if candidate.lower().endswith(".local"):
+        candidate = candidate[:-len(".local")]
     return candidate if _HOST_ID.fullmatch(candidate) else None
 
 

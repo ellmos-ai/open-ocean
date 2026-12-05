@@ -82,7 +82,12 @@ def test_missing_or_mismatched_runtime_binding_stays_unknown(tmp_path, case):
     assert not runtime_binding_matches(install, raw, runtime, tmp_path, hostname=HOST)
 
 
-@pytest.mark.parametrize("hostname", ["", "bad host", "host.example.org", "../host"])
+def test_macos_mdns_suffix_is_not_part_of_host_id():
+    assert validated_host_id("Lukass-Mac-Studio.local") == "Lukass-Mac-Studio"
+    assert validated_host_id("Mac-1764940123456.LOCAL") == "Mac-1764940123456"
+
+
+@pytest.mark.parametrize("hostname", ["", "bad host", "host.example.org", "../host", ".local", "a.b.local"])
 def test_invalid_or_unavailable_os_host_id_remains_open(hostname, monkeypatch):
     assert validated_host_id(hostname) is None
     binding = new_install_binding(hostname)

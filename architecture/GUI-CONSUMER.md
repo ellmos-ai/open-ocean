@@ -1,15 +1,15 @@
 # Gemeinsame GUI: Ocean-Verbrauchervertrag
 
-Stand: 2026-11-22. Implementierter Kandidat, keine Produktionsinstallation und
+Stand: 2026-12-05. Implementierter Kandidat, keine Produktionsinstallation und
 kein Laufzeit-, Browser- oder Geräteabnahmebeleg. Open Ocean bleibt Version 0.1.2.
 
 ## Release und Herkunft
 
 `architecture/gui-consumer.v1.json` bindet den gepinnten Stand
-[GUI 0.2.42](https://github.com/ellmos-ai/ellmos-system-gui/releases/tag/v0.2.42)
-an den gemeinsamen Quellencommit `95cf176ba7f80bf94ce56de8fa15a9aab5a975e0` und den Archiv-SHA-256
-`1edcf7ae0fa1cec3547be27472a612405c5321eac0fc2eb636b0b185c7b5a378`.
-Das Archiv enthält 52 HTML-Seiten und 418 im Distmanifest deklarierte
+[GUI 0.2.43](https://github.com/ellmos-ai/ellmos-system-gui/releases/tag/v0.2.43)
+an den gemeinsamen Quellencommit `13db0089b554f7bb031661b41cc2c54c3741e9ad` und den Archiv-SHA-256
+`ddb56ca70d55467cb0ac66850f6e7a90163b109c21dce7bbb38f1c386ce6637b`.
+Das Archiv enthält 52 HTML-Seiten und 417 im Distmanifest deklarierte
 Dateien. Der Pin behält `status=pinned_artifact_only` und `activation_ready=false`:
 Archivprüfung, Platzierung, Backendadapter und Geräteabnahme benötigen jeweils
 ihren eigenen Beleg. Die vorhandenen Consumer prüfen das veröffentlichte Artefakt;

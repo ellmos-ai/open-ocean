@@ -23,7 +23,7 @@
         "repo": "ellmos-ai/open-ocean",
         "path": "CHANGELOG.md",
         "revision": "e943015",
-        "sha256": "db95b4e98101ccea4bdf0e1b7a0839216a214dbd3eaec1aefe6ad176a0c852aa",
+        "sha256": "7d30cdb24067fe0e1f025bf1888896df4df26bed50484dbfa5dffe2b068b1d7d",
         "observed_at": "2026-11-24T00:01:04Z"
       },
       "language": "en",
@@ -94,12 +94,12 @@
         {
           "path": "CHANGELOG.md",
           "language": "en",
-          "sha256": "db95b4e98101ccea4bdf0e1b7a0839216a214dbd3eaec1aefe6ad176a0c852aa"
+          "sha256": "7d30cdb24067fe0e1f025bf1888896df4df26bed50484dbfa5dffe2b068b1d7d"
         },
         {
           "path": "CHANGELOG_de.md",
           "language": "de",
-          "sha256": "5d3fe00ee05d13c1410a103966a769101206446bc823cb3fa7a03a16a69bc597"
+          "sha256": "004cb946de051e52a820bf7b4e241ada1c3f19f0d1d8102cef9b97e02f9dcb47"
         }
       ],
       "family": {
@@ -217,7 +217,7 @@
         "repo": "ellmos-ai/open-ocean",
         "path": "THIRD_PARTY_LICENSES.md",
         "revision": "91e15a3",
-        "sha256": "da5af55e13cfc6a7bdfce8d38aec8767656a3e2f88932030f125ddc5d6faada4",
+        "sha256": "c515c80876935b4e84a78e59e731c9a56c4b491fc7c7d1fb5d5aded9cf5ed19e",
         "observed_at": "2026-10-11T03:59:59Z"
       },
       "language": "en",

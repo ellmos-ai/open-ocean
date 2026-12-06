@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — 2026-12-05
+
+### Fixed: the wheel no longer ships `ocean_resources`
+
+- The wheel shipped the repository's own copy of `ocean_resources`. Installed next to the real `ocean-resources` package, that copy shadowed it, so a consumer's check of the pinned resource provider failed.
+- The wheel now contains only `tools`, and `ocean-resources` is a regular dependency, pinned to tag `v0.2.0`, on Python 3.11+.
+- The in-repo copy is still used by the test suite and is no longer installed.
+- New slow test: builds the wheel and checks that it has no `ocean_resources/` and declares the dependency.
+
 ## Unreleased — 2026-11-24
 
 ### Documentation & World-Set Parity (A16, A18)

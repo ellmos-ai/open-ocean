@@ -1,5 +1,14 @@
 # Änderungsprotokoll
 
+## Unveröffentlicht — 2026-12-05
+
+### Behoben: Das Wheel liefert `ocean_resources` nicht mehr mit
+
+- Das Wheel enthielt die repo-eigene Kopie von `ocean_resources`. Neben dem echten Paket `ocean-resources` installiert, hat diese Kopie es verdeckt; die Prüfung des gepinnten Ressourcen-Providers beim Verbraucher schlug deshalb fehl.
+- Das Wheel enthält jetzt nur noch `tools`. `ocean-resources` ist eine reguläre Abhängigkeit, gepinnt auf den Tag `v0.2.0`, ab Python 3.11.
+- Die Kopie im Repository nutzt weiterhin die Testsuite; sie wird nicht mehr installiert.
+- Neuer langsamer Test: baut das Wheel und prüft, dass es kein `ocean_resources/` enthält und die Abhängigkeit deklariert.
+
 ## Unveröffentlicht — 2026-11-24
 
 ### Dokumentation & World-Set-Parität (A16, A18)

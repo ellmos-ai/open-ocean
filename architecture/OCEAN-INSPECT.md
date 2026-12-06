@@ -10,7 +10,7 @@ Explorer owns resolution import, receipt schemas, Ed25519 verification, trust po
 identity and coverage verdicts. OCEAN does not scan the host and does not reproduce those rules.
 
 The Full Dev recipe calls the composition role `module:software-endpoint-registry`. Its exact OCEAN
-binding resolves that alias to `ellmos-ai/system-explorer` at commit
+binding resolves that alias to `open201miles/system-explorer` at commit
 `ec50c92319ba8fc262d695b86818fc85666feff7`: provider ID `system-explorer`, package
 `system_explorer`, CLI `system-explorer`, version `0.4.0`. The alias is not a second provider owner.
 

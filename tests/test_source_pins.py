@@ -47,7 +47,7 @@ def _fixture(root: Path) -> dict[str, Path | dict]:
     crosswalk.write_bytes(b'{"skills": []}\n')
 
     registry_uri = (
-        "repo://ellmos-ai/skills@"
+        "repo://open201miles/skills@"
         "08e1fe212d58075bc00e2f8403c104a507857c05/registry/components.json"
     )
     bindings = {
@@ -222,7 +222,7 @@ def _advance_fixture(fixture: dict[str, Path | dict]) -> str:
     bindings_path = recipe / "manifests" / "component.registry.bindings.v1.json"
     bindings = json.loads(bindings_path.read_text(encoding="utf-8"))
     source = bindings["sources"]["registry:skills-components"]
-    source["uri"] = "repo://ellmos-ai/skills@" + "1" * 40 + "/registry/components.json"
+    source["uri"] = "repo://open201miles/skills@" + "1" * 40 + "/registry/components.json"
     source["sha256"] = _sha256(registry.read_bytes())
     bindings.pop("content_hash", None)
     bindings["content_hash"] = canonical_hash(bindings)

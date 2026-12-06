@@ -29,6 +29,6 @@ def test_wheel_ships_tools_but_not_ocean_resources(tmp_path):
         metadata = email.message_from_bytes(archive.read(next(n for n in names if n.endswith(".dist-info/METADATA"))))
     assert not any(name.startswith("ocean_resources/") for name in names)
     assert "tools/ocean_lifecycle.py" in names
-    assert any(requirement.startswith("ocean-resources@ git+https://github.com/ellmos-ai/ocean-resources@v0.2.0")
-               or requirement.startswith("ocean-resources @ git+https://github.com/ellmos-ai/ocean-resources@v0.2.0")
+    assert any(requirement.startswith("ocean-resources@ git+https://github.com/open201miles/201miles-resources@v0.2.0")
+               or requirement.startswith("ocean-resources @ git+https://github.com/open201miles/201miles-resources@v0.2.0")
                for requirement in metadata.get_all("Requires-Dist"))

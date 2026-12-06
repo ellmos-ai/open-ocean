@@ -1,7 +1,7 @@
 {
   "schema": "ellmos.document-register.v1",
   "register_id": "open-ocean",
-  "owner_repo": "ellmos-ai/open-ocean",
+  "owner_repo": "open201miles/201miles-adaptive-installer",
   "authority": "repo-local-register-no-cutover",
   "cutover_performed": false,
   "observed_at": "2026-11-24T00:01:04Z",
@@ -12,7 +12,7 @@
       "title": "Changelog",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -20,7 +20,7 @@
       "class": "registry-wayfinder",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "CHANGELOG.md",
         "revision": "e943015",
         "sha256": "7d30cdb24067fe0e1f025bf1888896df4df26bed50484dbfa5dffe2b068b1d7d",
@@ -115,7 +115,7 @@
       "title": "Security Policy / Sicherheitsrichtlinie",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -123,7 +123,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "SECURITY.md",
         "revision": "19b4b4d",
         "sha256": "a27c702917244aaf3e94fb2018664df6470fbd365a75ab262d348186b5e11a4a",
@@ -206,7 +206,7 @@
       "title": "Third-Party Licenses & Dependency Inventory",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -214,7 +214,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "THIRD_PARTY_LICENSES.md",
         "revision": "91e15a3",
         "sha256": "c515c80876935b4e84a78e59e731c9a56c4b491fc7c7d1fb5d5aded9cf5ed19e",
@@ -283,7 +283,7 @@
       "title": "open-ocean",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -291,7 +291,7 @@
       "class": "boot-entry",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "llms.txt",
         "revision": "e943015",
         "sha256": "61160ac322fff58739f9940b0b0e9b58ef2ca3cfa533e5218b6d15fe05a01455",
@@ -360,7 +360,7 @@
       "title": "BACH → open-ocean: extraction roadmap",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean",
@@ -369,7 +369,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "architecture/BACH-EXTRACTION-ROADMAP.md",
         "revision": "7127a0f",
         "sha256": "a91a7f81dda2177650d592ac1118d657b0fbf7ed0b7e0782e7e2abe7a5d3dd41",
@@ -429,7 +429,7 @@
       "title": "Gemeinsame GUI: Ocean-Verbrauchervertrag",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean",
@@ -438,7 +438,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "architecture/GUI-CONSUMER.md",
         "revision": "e943015",
         "sha256": "f0390de4271293cd8ccb60338ae70250def7bd1abfcbd1b3371a0e0d253299bc",
@@ -493,7 +493,7 @@
       "title": "Installer target structure",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -501,7 +501,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "architecture/INSTALLER-TARGET.md",
         "revision": "9ec6402",
         "sha256": "7b9e8ff1da5160e10ddd0138bf9cd0187867baa1c8814f3435833c1c72135eec",
@@ -598,7 +598,7 @@
       "title": "OCEAN inspect",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -606,7 +606,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "architecture/OCEAN-INSPECT.md",
         "revision": "40dfb68",
         "sha256": "213c8bce998a52fe128665699a81a98d3880d85fda3acf9173c7813b1e0907a3",
@@ -673,7 +673,7 @@
       "title": "Operator UI selection",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -681,7 +681,7 @@
       "class": "historical-evidence",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "architecture/OPERATOR-UI-SELECTION.md",
         "revision": "fce8b20",
         "sha256": "bb63539b61dd4116ef123c887a493678fc697b7bfb34ab25dbb0e900dd1f9496",
@@ -714,7 +714,7 @@
       "title": "Ocean als Verbraucher der System GUI",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean",
@@ -723,7 +723,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "docs/GUI-CONSUMER.md",
         "revision": "e943015",
         "sha256": "ed4790205a16ef1b659e6859aab0cb8da9f9b164e19f1a52b2aa07551612d119",
@@ -756,7 +756,7 @@
       "title": "K9 – permanenter CI-Nachweis der sechs offenen Operationen",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -764,7 +764,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "docs/K9-REMAINING-CI.md",
         "revision": "b65c253",
         "sha256": "7edabb440e407dd87b07eb6a5bfc3345a9f5433361c757bd8a7fe876dee8630c",
@@ -797,7 +797,7 @@
       "title": "K9 – Vergleich der sechs offenen Operationen",
       "owner": {
         "role": "repository-maintainers",
-        "repo": "ellmos-ai/open-ocean"
+        "repo": "open201miles/201miles-adaptive-installer"
       },
       "product_scope": [
         "ocean"
@@ -805,7 +805,7 @@
       "class": "normative-authority",
       "status": "current",
       "source": {
-        "repo": "ellmos-ai/open-ocean",
+        "repo": "open201miles/201miles-adaptive-installer",
         "path": "docs/K9-REMAINING-OPERATIONS-CONTRACT.md",
         "revision": "6ce5cd9",
         "sha256": "9bb5aabe0b04dc38f578e6c02026a0364d8a88b762c592ccba6ba5dfe1434663",

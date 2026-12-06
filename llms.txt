@@ -46,7 +46,7 @@ Use `python ocean.py --help` and subcommand help (or [`docs/api/cli-reference.md
 coverage semantics to its native APIs in a temporary store. It never scans or mutates the target.
 The positional role path delegates to `python -m unified_gui.console start` and
 never enters the installed-runtime lifecycle. Its explicit fallback order is
-task-master, [COMA](https://github.com/ellmos-ai/coma) via `python -m coma session`, then the module-declared starter.
+task-master, [COMA](https://github.com/open201miles/coma) via `python -m coma session`, then the module-declared starter.
 
 ## Primary documents
 
@@ -61,7 +61,7 @@ task-master, [COMA](https://github.com/ellmos-ai/coma) via `python -m coma sessi
 
 ## Project Information
 
-- **Repository**: https://github.com/ellmos-ai/open-ocean
+- **Repository**: https://github.com/open201miles/201miles-adaptive-installer
 - **Organization**: ellmos-ai
 - **License**: MIT
 - **Last Checked**: 2026-11-24 (baseline audit 2026-09-29)

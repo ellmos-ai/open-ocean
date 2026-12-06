@@ -31,7 +31,7 @@
       ]
     },
     "task_master": {
-      "repository": "https://github.com/ellmos-ai/task-master",
+      "repository": "https://github.com/open201miles/task-master",
       "commit": "88941bf49a2ec52a741a75d90053f42491d15e90",
       "inspection": "AST plus SHA-256 of taskplan/transit; no import or runtime boot",
       "transit_contract_version": "v1alpha1",

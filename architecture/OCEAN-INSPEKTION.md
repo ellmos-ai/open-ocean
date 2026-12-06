@@ -12,7 +12,7 @@ Vertrauensregeln, Komponentenidentität und Coverage-Verdicts. OCEAN scannt den 
 diese Regeln nicht nach.
 
 Das Full-Dev-Rezept nennt die Kompositionsrolle `module:software-endpoint-registry`. Das exakte
-OCEAN-Binding löst diesen Alias auf `ellmos-ai/system-explorer` am Commit
+OCEAN-Binding löst diesen Alias auf `open201miles/system-explorer` am Commit
 `ec50c92319ba8fc262d695b86818fc85666feff7` auf: Anbieter-ID `system-explorer`, Paket
 `system_explorer`, CLI `system-explorer`, Version `0.4.0`. Der Alias ist kein zweiter fachlicher
 Eigentümer.

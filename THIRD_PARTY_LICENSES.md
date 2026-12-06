@@ -11,7 +11,7 @@ System Explorer provider:
 | Package | Purpose | License | Source / Upstream |
 |---|---|---|---|
 | **cryptography** | Verify signed Actual-Self evidence through System Explorer | Apache-2.0 OR BSD-3-Clause | [pyca/cryptography](https://github.com/pyca/cryptography) |
-| **ocean-resources** (Python 3.11+) | Host resource core: RAM distribution and the pipeline catalog | MIT | [ellmos-ai/ocean-resources](https://github.com/ellmos-ai/ocean-resources), tag `v0.2.0` |
+| **ocean-resources** (Python 3.11+) | Host resource core: RAM distribution and the pipeline catalog | MIT | [open201miles/201miles-resources](https://github.com/open201miles/201miles-resources), tag `v0.2.0` |
 
 Standard-library components include:
 - `argparse` — Command-line argument parsing

@@ -9,7 +9,7 @@
     "note": "A skeleton, not a system manifest. It records which recipes open-ocean intends to consume and where they live. It resolves nothing and installs nothing."
   },
   "recipe_source": {
-    "repository": "ellmos-ai/bundles",
+    "repository": "open201miles/201miles-bundles",
     "role": "the recipe layer; manifests are maintained and released there, wave by wave",
     "why_separate": "Recipes are ready months before the system that consumes them. Carrying copies here would make this repository look finished while the system is not, and would fork the manifests the moment the recipe repo moves on."
   },

@@ -47,7 +47,7 @@ def _make_archive_and_pin(root: Path) -> tuple[Path, Path]:
         "status": "pinned_artifact_only",
         "activation_ready": False,
         "source": {
-            "repository": "ellmos-ai/ellmos-system-gui",
+            "repository": "open201miles/201miles-universal-gui",
             "commit": COMMIT,
             "archive_sha256": _digest(archive.read_bytes()),
             "dist_manifest_schema": "ellmos-system-gui.dist.v1",

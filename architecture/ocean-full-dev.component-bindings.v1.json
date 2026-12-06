@@ -10,7 +10,7 @@
     "module:accounts-core": {
       "component_type": "module",
       "catalog_id": "accounts-core",
-      "repository": "https://github.com/ellmos-ai/accounts-core.git",
+      "repository": "https://github.com/open201miles/accounts-core.git",
       "commit": "588ab7d2db274621c5982a3234f2fb540627f664",
       "placement_id": "accounts-core",
       "required_provides": [
@@ -45,7 +45,7 @@
     "module:sqlite-transit-sync": {
       "component_type": "module",
       "catalog_id": "sqlite-transit-sync",
-      "repository": "https://github.com/ellmos-ai/sqlite-transit-sync.git",
+      "repository": "https://github.com/open201miles/sqlite-transit-sync.git",
       "commit": "d9d517d6711fa9597c960c127cf6476f3af9d072",
       "placement_id": "sqlite-transit-sync",
       "required_provides": [
@@ -56,7 +56,7 @@
     "module:software-endpoint-registry": {
       "component_type": "module",
       "catalog_id": "system-explorer",
-      "repository": "https://github.com/ellmos-ai/system-explorer.git",
+      "repository": "https://github.com/open201miles/system-explorer.git",
       "commit": "ec50c92319ba8fc262d695b86818fc85666feff7",
       "placement_id": "software-endpoint-registry",
       "required_provides": [

@@ -51,7 +51,7 @@ def fixture(root: Path, *, malicious_name: str | None = None):
     pin = {
         "schema": "ellmos.open-ocean.gui-consumer.v1", "id": "ellmos-system-gui",
         "version": "0.1.3", "status": "pinned_artifact_only", "activation_ready": False,
-        "source": {"repository": "ellmos-ai/ellmos-system-gui", "commit": COMMIT,
+        "source": {"repository": "open201miles/201miles-universal-gui", "commit": COMMIT,
                    "archive_sha256": digest(archive.read_bytes()),
                    "dist_manifest_schema": "ellmos-system-gui.dist.v1"},
         "required_backend_routes": [

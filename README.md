@@ -14,9 +14,9 @@ documents pinned Astro releases, native read-only adapters and open runtime gate
 
 [![Version](https://img.shields.io/badge/version-0.1.2-blue.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
-[![CI](https://github.com/ellmos-ai/open-ocean/actions/workflows/ci.yml/badge.svg)](https://github.com/ellmos-ai/open-ocean/actions/workflows/ci.yml)
+[![CI](https://github.com/open201miles/201miles-adaptive-installer/actions/workflows/ci.yml/badge.svg)](https://github.com/open201miles/201miles-adaptive-installer/actions/workflows/ci.yml)
 [![Pytest](https://img.shields.io/badge/pytest-360%20passed-brightgreen.svg)](tests/)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-informational.svg)](https://github.com/ellmos-ai/open-ocean)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-informational.svg)](https://github.com/open201miles/201miles-adaptive-installer)
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Security Policy](https://img.shields.io/badge/security-48h%20SLA%20%7C%205d%20Triage-blue.svg)](SECURITY.md)
 [![Privacy](https://img.shields.io/badge/privacy-100%25%20Local--First%20%7C%20Zero--Egress-brightgreen.svg)](SECURITY.md)
@@ -52,7 +52,7 @@ documents pinned Astro releases, native read-only adapters and open runtime gate
 ## What it is
 
 open-ocean reads **recipes** — bundle manifests from the public
-[`ellmos-ai/bundles`](https://github.com/ellmos-ai/bundles) repository — and turns them into a
+[`open201miles/201miles-bundles`](https://github.com/open201miles/201miles-bundles) repository — and turns them into a
 working local installation. Every component is checked against a SHA-256 pin before anything is
 written, placed into an isolated workspace, activated there, and recorded so that the whole
 installation can be rolled back exactly.
@@ -394,8 +394,8 @@ receipt verification).
 
 ```bash
 # Get the installer and the public recipes
-git clone https://github.com/ellmos-ai/open-ocean.git
-git clone https://github.com/ellmos-ai/bundles.git
+git clone https://github.com/open201miles/201miles-adaptive-installer.git
+git clone https://github.com/open201miles/201miles-bundles.git
 cd open-ocean
 pip install -e .
 
@@ -539,19 +539,19 @@ update both. Security issues go through the channel below, not public issues.
 
 | Repository | Role |
 |---|---|
-| [`ellmos-ai/bundles`](https://github.com/ellmos-ai/bundles) | Recipe layer: bundle manifests and catalogues consumed here |
+| [`open201miles/201miles-bundles`](https://github.com/open201miles/201miles-bundles) | Recipe layer: bundle manifests and catalogues consumed here |
 | [`ellmos-ai/bach`](https://github.com/ellmos-ai/bach) | The original full system open-ocean grows out of |
 | [`ellmos-ai/rinnsal`](https://github.com/ellmos-ai/rinnsal) | Lightweight local-first agent infrastructure |
-| [`ellmos-ai/coma`](https://github.com/ellmos-ai/coma) | Optional COMA session fallback for role startup when the unified-gui console and task-master are unavailable. |
-| [`ellmos-ai/policy-registry`](https://github.com/ellmos-ai/policy-registry) | Machine-readable policies, governance rules, and system gates |
-| [`ellmos-ai/system-explorer`](https://github.com/ellmos-ai/system-explorer) | System-wide inspection; provider behind `ocean inspect` |
-| [`ellmos-ai/sqlite-transit-sync`](https://github.com/ellmos-ai/sqlite-transit-sync) | Conflict-free SQLite state replication |
-| [`ellmos-ai/decision-clicker`](https://github.com/ellmos-ai/decision-clicker) | Human-in-the-loop decision routing |
-| [`ellmos-ai/memoryhooker`](https://github.com/ellmos-ai/memoryhooker) | Agent session context and memory hooks |
-| [`ellmos-ai/workflowhooker`](https://github.com/ellmos-ai/workflowhooker) | Agent workflow lifecycle hooks |
-| [`ellmos-ai/ellmos-filecommander-mcp`](https://github.com/ellmos-ai/ellmos-filecommander-mcp) | Local filesystem MCP server |
-| [`ellmos-ai/ellmos-codecommander-mcp`](https://github.com/ellmos-ai/ellmos-codecommander-mcp) | Code analysis and refactoring MCP server |
-| [`ellmos-ai/ellmos-controlcenter-mcp`](https://github.com/ellmos-ai/ellmos-controlcenter-mcp) | Agent tool routing and profile MCP server |
+| [`open201miles/coma`](https://github.com/open201miles/coma) | Optional COMA session fallback for role startup when the unified-gui console and task-master are unavailable. |
+| [`open201miles/policy-registry`](https://github.com/open201miles/policy-registry) | Machine-readable policies, governance rules, and system gates |
+| [`open201miles/system-explorer`](https://github.com/open201miles/system-explorer) | System-wide inspection; provider behind `ocean inspect` |
+| [`open201miles/sqlite-transit-sync`](https://github.com/open201miles/sqlite-transit-sync) | Conflict-free SQLite state replication |
+| [`open201miles/decision-clicker`](https://github.com/open201miles/decision-clicker) | Human-in-the-loop decision routing |
+| [`open201miles/memoryhooker`](https://github.com/open201miles/memoryhooker) | Agent session context and memory hooks |
+| [`open201miles/workflowhooker`](https://github.com/open201miles/workflowhooker) | Agent workflow lifecycle hooks |
+| [`open201miles/filecommander-mcp`](https://github.com/open201miles/filecommander-mcp) | Local filesystem MCP server |
+| [`open201miles/codecommander-mcp`](https://github.com/open201miles/codecommander-mcp) | Code analysis and refactoring MCP server |
+| [`open201miles/controlcenter-mcp`](https://github.com/open201miles/controlcenter-mcp) | Agent tool routing and profile MCP server |
 | [`dev-bricks/DevCenter`](https://github.com/dev-bricks/DevCenter) | Modular developer tooling and workspace launcher |
 | [`dev-bricks/CodeBox`](https://github.com/dev-bricks/CodeBox) | Sandbox and snippet management |
 | [`file-bricks/ExplorerPro`](https://github.com/file-bricks/ExplorerPro) | File management and directory synchronisation GUI |
@@ -568,7 +568,7 @@ Security and data integrity are governed by [`SECURITY.md`](SECURITY.md):
   - `security@ellmos.ai`
   - `security@open-bricks.org`
   - Fallback: `support@lukasgeiger.com`, `lukas@open-bricks.org`
-- **Advisory Channel**: [GitHub Security Advisories](https://github.com/ellmos-ai/open-ocean/security/advisories)
+- **Advisory Channel**: [GitHub Security Advisories](https://github.com/open201miles/201miles-adaptive-installer/security/advisories)
 
 ---
 

@@ -1,3 +1,5 @@
+<img src="assets/banner-201miles.png" width="100%" alt="201miles adaptive installer banner: a buoy tender laying a line of buoys">
+
 [![Open-Ocean illustrated banner with a red play button; click to watch the video on YouTube](assets/ocean-film-player.svg)](https://youtu.be/S-oiYUg4GLA)
 
 # open-ocean

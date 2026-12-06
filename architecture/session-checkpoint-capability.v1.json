@@ -5,7 +5,7 @@
   "claim_boundary": "This defines and pins the neutral session-checkpoint carrier. It does not collect BACH state, itself restore BACH state, prove old/new output parity, modify BACH, provide a bundle or pass an off-host sluice test. Ocean has no BACH restore adapter.",
   "carrier": {
     "id": "session-checkpoint",
-    "repository": "https://github.com/ellmos-ai/session-checkpoint",
+    "repository": "https://github.com/open201miles/session-checkpoint",
     "commit": "a0b89ad135f723c825f64cba8e8fb4d9f8d529b5",
     "version": "0.1.1",
     "visibility": "public",

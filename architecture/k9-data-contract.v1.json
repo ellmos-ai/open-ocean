@@ -24,13 +24,13 @@
     },
     "carrier": {
       "id": "sqlite-transit-sync",
-      "repository": "https://github.com/ellmos-ai/sqlite-transit-sync",
+      "repository": "https://github.com/open201miles/sqlite-transit-sync",
       "commit": "7648a20b11ca958e9622d2b5d8a13fd02613e92a",
       "fixture_mode": "temporary anonymized SQLite databases only"
     },
     "session_checkpoint_carrier": {
       "id": "session-checkpoint",
-      "repository": "https://github.com/ellmos-ai/session-checkpoint",
+      "repository": "https://github.com/open201miles/session-checkpoint",
       "commit": "a0b89ad135f723c825f64cba8e8fb4d9f8d529b5",
       "version": "0.1.1",
       "fixture_mode": "temporary module-owned checkpoint stores only"

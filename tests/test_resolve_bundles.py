@@ -317,7 +317,7 @@ class ResolveModuleSkillAccessSurfaceTests(unittest.TestCase):
         binding = {
             "component_type": "module",
             "catalog_id": "system-explorer",
-            "repository": "https://github.com/ellmos-ai/system-explorer.git",
+            "repository": "https://github.com/open201miles/system-explorer.git",
             "commit": "a" * 40,
             "placement_id": "software-endpoint-registry",
             "required_provides": ["software.endpoint.registry"],
@@ -385,7 +385,7 @@ class ResolveModuleSkillAccessSurfaceTests(unittest.TestCase):
             "id": "system-explorer",
             "source_of_truth": {
                 "type": "git-repository",
-                "repository": "https://github.com/ellmos-ai/system-explorer",
+                "repository": "https://github.com/open201miles/system-explorer",
             },
             "resolved_source": "system-explorer",
             "provides": ["system.software-resource.mapping"],

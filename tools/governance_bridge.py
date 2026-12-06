@@ -24,7 +24,7 @@ MAX_CELL = 256
 MAX_REGISTRY_BYTES = 16 * 1024 * 1024
 MAX_ENTRIES = 5000  # more than this is an error, never a silent cut (count would claim completeness)
 REGISTRY_SCHEMA = "bach.policy-registry.v1"
-REPOSITORY = "https://github.com/ellmos-ai/policy-registry"
+REPOSITORY = "https://github.com/open201miles/policy-registry"
 POINTER_FIELDS = ("id", "kind", "title", "scope", "version", "privacy", "status", "adoption", "priority",
                   "precedence", "valid_from", "valid_until", "supersedes", "superseded_by")
 

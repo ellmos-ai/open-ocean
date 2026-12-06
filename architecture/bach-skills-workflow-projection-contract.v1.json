@@ -116,7 +116,7 @@
   },
   "toolchain_alignment": {
     "workflowhooker": {
-      "repo": "ellmos-ai/workflowhooker",
+      "repo": "open201miles/workflowhooker",
       "version": "0.2.1",
       "provides": ["workflow.hook", "workflow.check"],
       "kind": "workflow",

@@ -6,7 +6,7 @@ kein Laufzeit-, Browser- oder Geräteabnahmebeleg. Open Ocean bleibt Version 0.1
 ## Release und Herkunft
 
 `architecture/gui-consumer.v1.json` bindet den gepinnten Stand
-[GUI 0.2.43](https://github.com/ellmos-ai/ellmos-system-gui/releases/tag/v0.2.43)
+[GUI 0.2.43](https://github.com/open201miles/201miles-universal-gui/releases/tag/v0.2.43)
 an den gemeinsamen Quellencommit `13db0089b554f7bb031661b41cc2c54c3741e9ad` und den Archiv-SHA-256
 `ddb56ca70d55467cb0ac66850f6e7a90163b109c21dce7bbb38f1c386ce6637b`.
 Das Archiv enthält 52 HTML-Seiten und 417 im Distmanifest deklarierte

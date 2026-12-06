@@ -875,7 +875,7 @@ def test_bach_runtime_runs_and_stops_through_workspace_control(tmp_path, monkeyp
         target.parent.mkdir(parents=True, exist_ok=True)
         content = json.dumps(example_roots) + "\n" if relative.endswith("lock_roots.example.json") else "{}\n"
         target.write_text(content, encoding="utf-8")
-    lock_repo = "https://github.com/ellmos-ai/lock-master.git"
+    lock_repo = "https://github.com/open201miles/lock-master.git"
     lock_sha = "e" * 40
     lock_proof = {"head": lock_sha, "repository": lock_repo, "workspace_path": str(lock_master),
                   "git_root": str(lock_master), "clean": "true"}
@@ -1011,7 +1011,7 @@ def test_bach_lock_scanner_binding_requires_exact_fetched_source(tmp_path, monke
         target = source / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("{}\n", encoding="utf-8")
-    repository = "https://github.com/ellmos-ai/lock-master.git"
+    repository = "https://github.com/open201miles/lock-master.git"
     sha = "e" * 40
     proof = {"head": sha, "repository": repository, "workspace_path": str(source),
              "git_root": str(source), "clean": "true"}

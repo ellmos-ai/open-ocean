@@ -28,7 +28,7 @@ What this script does (INSTALLER-TARGET.md "Resolve" + "Verify"):
   5. Classify and resolve each component by kind:
        module:<id>          -> .MODULES/_scripts/module_resolver.py's catalog
                                 (modules.catalog.json), same lookup logic
-       skill:<name>          -> the native ellmos-ai/skills `components.json`
+       skill:<name>          -> the native open201miles/skills `components.json`
                                  registry, matched by `name`. The recipe provider's
                                  `skills.registry.crosswalk.v1.json` is a separate
                                  identity map used by its binding verifier; it is

@@ -52,7 +52,7 @@ jobs:
       - name: Check out Ocean adapter evidence
         uses: actions/checkout@v4
         with:
-          repository: ellmos-ai/open-ocean
+          repository: open201miles/201miles-adaptive-installer
           ref: 7127a0f5beea7d3784121c89ca69a118af5ca32b
           path: _k9/ocean
           persist-credentials: false
@@ -60,7 +60,7 @@ jobs:
       - name: Check out carrier evidence
         uses: actions/checkout@v4
         with:
-          repository: ellmos-ai/sqlite-transit-sync
+          repository: open201miles/sqlite-transit-sync
           ref: 7648a20b11ca958e9622d2b5d8a13fd02613e92a
           path: _k9/carrier
           persist-credentials: false

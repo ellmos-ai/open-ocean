@@ -30,7 +30,7 @@ class ShippedFullDevBindingTests(unittest.TestCase):
                                 "id": "accounts-core",
                                 "source_of_truth": {
                                     "type": "git-repository",
-                                    "repository": "https://github.com/ellmos-ai/accounts-core",
+                                    "repository": "https://github.com/open201miles/accounts-core",
                                 },
                                 "resolved_source": "accounts-core",
                                 "provides": ["accounts.transit.projection"],
@@ -39,7 +39,7 @@ class ShippedFullDevBindingTests(unittest.TestCase):
                                 "id": "sqlite-transit-sync",
                                 "source_of_truth": {
                                     "type": "git-repository",
-                                    "repository": "https://github.com/ellmos-ai/sqlite-transit-sync",
+                                    "repository": "https://github.com/open201miles/sqlite-transit-sync",
                                 },
                                 "resolved_source": "sqlite-transit-sync",
                                 "provides": ["projection.readonly.verify"],

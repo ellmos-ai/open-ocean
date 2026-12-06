@@ -11,7 +11,7 @@
     },
     "carrier": {
       "id": "sqlite-transit-sync",
-      "repository": "https://github.com/ellmos-ai/sqlite-transit-sync",
+      "repository": "https://github.com/open201miles/sqlite-transit-sync",
       "commit": "7648a20b11ca958e9622d2b5d8a13fd02613e92a",
       "required_surfaces": [
         "TransitSync.push",

@@ -71,12 +71,12 @@ def test_pyproject_pep621_metadata():
     assert not any(dep.startswith("httpx") for dep in opt_deps["gui"])
 
     urls = project.get("urls", {})
-    assert urls.get("Homepage") == "https://github.com/ellmos-ai/open-ocean"
-    assert urls.get("Repository") == "https://github.com/ellmos-ai/open-ocean.git"
-    assert urls.get("Issues") == "https://github.com/ellmos-ai/open-ocean/issues"
-    assert urls.get("Changelog") == "https://github.com/ellmos-ai/open-ocean/blob/main/CHANGELOG.md"
-    assert urls.get("Documentation") == "https://github.com/ellmos-ai/open-ocean#readme"
-    assert urls.get("Security") == "https://github.com/ellmos-ai/open-ocean/blob/main/SECURITY.md"
+    assert urls.get("Homepage") == "https://github.com/open201miles/201miles-adaptive-installer"
+    assert urls.get("Repository") == "https://github.com/open201miles/201miles-adaptive-installer.git"
+    assert urls.get("Issues") == "https://github.com/open201miles/201miles-adaptive-installer/issues"
+    assert urls.get("Changelog") == "https://github.com/open201miles/201miles-adaptive-installer/blob/main/CHANGELOG.md"
+    assert urls.get("Documentation") == "https://github.com/open201miles/201miles-adaptive-installer#readme"
+    assert urls.get("Security") == "https://github.com/open201miles/201miles-adaptive-installer/blob/main/SECURITY.md"
     assert urls.get("Parent Organization") == "https://github.com/ellmos-ai"
     assert urls.get("Umbrella Ecosystem") == "https://github.com/open-bricks"
 
@@ -105,7 +105,7 @@ def test_security_policy_contract():
     assert "security@open-bricks.org" in content
     assert "support@lukasgeiger.com" in content
     assert "lukas@open-bricks.org" in content
-    assert "https://github.com/ellmos-ai/open-ocean/security/advisories" in content
+    assert "https://github.com/open201miles/201miles-adaptive-installer/security/advisories" in content
 
 
 def test_readme_badges_and_parity():
@@ -230,13 +230,13 @@ def test_public_readmes_keep_internal_product_terms_out():
 def test_readme_sibling_ecosystem_table():
     """Verify that sibling ecosystem repos across orgs are represented in both READMEs."""
     siblings = [
-        "ellmos-ai/bundles",
+        "open201miles/201miles-bundles",
         "ellmos-ai/bach",
         "ellmos-ai/rinnsal",
-        "ellmos-ai/policy-registry",
-        "ellmos-ai/system-explorer",
-        "ellmos-ai/sqlite-transit-sync",
-        "ellmos-ai/decision-clicker",
+        "open201miles/policy-registry",
+        "open201miles/system-explorer",
+        "open201miles/sqlite-transit-sync",
+        "open201miles/decision-clicker",
         "dev-bricks/DevCenter",
         "file-bricks/ExplorerPro",
         "doc-bricks/CleanMarkdown",
@@ -284,7 +284,7 @@ def test_llms_txt_contract():
     assert "v0.1.2" in content
     assert "INV-LOCAL-01" in content
     assert "INV-SLA-10" in content
-    assert "https://github.com/ellmos-ai/open-ocean" in content
+    assert "https://github.com/open201miles/201miles-adaptive-installer" in content
 
     installer_target = (ROOT / "architecture" / "INSTALLER-TARGET.md").read_text(
         encoding="utf-8"

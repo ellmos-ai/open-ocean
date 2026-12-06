@@ -407,7 +407,7 @@ def test_optional_exact_native_policy_provider_with_synthetic_registry(tmp_path,
     monkeypatch.syspath_prepend(str(source / "src"))
     monkeypatch.setattr(gui_bridge.sys, "dont_write_bytecode", True)
     binding = {"catalog_id": "policy-registry", "commit": "08add2bb598e9d301d225221ebef5721a7a0e833",
-               "repository": "https://github.com/ellmos-ai/policy-registry.git",
+               "repository": "https://github.com/open201miles/policy-registry.git",
                "provider_manifest": "ellmos-module.v2.json", "required_provides": ["policy.registry"]}
     entry = {"id": "fixture-public", "kind": "policy", "title": "Öffentliche Testregel", "scope": "global",
              "owner": "fixture", "priority": 1, "precedence": 1, "version": "1", "privacy": "public",

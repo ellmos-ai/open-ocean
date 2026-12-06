@@ -58,7 +58,7 @@ def _read_pin(path: Path) -> dict:
             and data.get("activation_ready") is False
             and isinstance(data.get("version"), str) and VERSION.fullmatch(data["version"])
             and isinstance(source, dict)
-            and source.get("repository") == "ellmos-ai/ellmos-system-gui"
+            and source.get("repository") == "open201miles/201miles-universal-gui"
             and isinstance(source.get("commit"), str) and HEX_40.fullmatch(source["commit"])
             and isinstance(source.get("archive_sha256"), str) and HEX_64.fullmatch(source["archive_sha256"])
             and source.get("dist_manifest_schema") == DIST_SCHEMA

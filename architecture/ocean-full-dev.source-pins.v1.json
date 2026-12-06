@@ -19,7 +19,7 @@
     }
   },
   "skills_registry": {
-    "uri": "repo://ellmos-ai/skills@3f87a456a18282ed8d07bd5634587c4da261dea3/registry/components.json",
+    "uri": "repo://open201miles/skills@3f87a456a18282ed8d07bd5634587c4da261dea3/registry/components.json",
     "sha256": "6fed91bf040258cd785878918029fd6c70bb3a5e00c2e8f5610e8aeeba7ce687"
   },
   "content_hash": "9d06d825bcb26ec0237bb68ecbc53c26f75de2b260423606a0b8e95e087523af"

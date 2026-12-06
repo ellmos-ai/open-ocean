@@ -190,7 +190,7 @@ def _write_plan_fixture(root: Path, *, runtime_providers: int = 1) -> dict[str, 
     crosswalk = bundles_root / "manifests" / "skills.registry.crosswalk.v1.json"
     crosswalk.write_text(json.dumps({"skills": []}), encoding="utf-8")
     registry_uri = (
-        "repo://ellmos-ai/skills@"
+        "repo://open201miles/skills@"
         "08e1fe212d58075bc00e2f8403c104a507857c05/registry/components.json"
     )
     provider_bindings = bundles_root / "manifests" / "component.registry.bindings.v1.json"

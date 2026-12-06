@@ -67,7 +67,7 @@ class ProjectWorkflowsTests(unittest.TestCase):
                     "id": "USMC",
                     "source_of_truth": {
                         "type": "git-repository",
-                        "repository": "https://github.com/ellmos-ai/usmc.git",
+                        "repository": "https://github.com/open201miles/usmc.git",
                     },
                     "resolved_source": "USMC",
                     "visibility": "public",
@@ -133,7 +133,7 @@ class ProjectWorkflowsTests(unittest.TestCase):
         refs = [m.ref for m in modules]
         self.assertEqual(refs, ["module:USMC", "module:UnresolvedModule"])
         self.assertEqual(modules[0].status, "resolved")
-        self.assertEqual(modules[0].detail["repository"], "https://github.com/ellmos-ai/usmc.git")
+        self.assertEqual(modules[0].detail["repository"], "https://github.com/open201miles/usmc.git")
         self.assertEqual(modules[1].status, "unresolved")
 
     def test_load_toolchains_from_db(self):
@@ -171,7 +171,7 @@ class ProjectWorkflowsTests(unittest.TestCase):
         self.assertIn("module:UnresolvedModule", modules_content)
         self.assertIn("resolved", modules_content)
         self.assertIn("unresolved", modules_content)
-        self.assertIn("https://github.com/ellmos-ai/usmc.git", modules_content)
+        self.assertIn("https://github.com/open201miles/usmc.git", modules_content)
 
         self.assertEqual(len(result["written_files"]), 2)
 

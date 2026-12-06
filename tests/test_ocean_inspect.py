@@ -166,7 +166,7 @@ def native_case(tmp_path: Path, native_checkout: Path) -> dict:
         text=True,
     )
     subprocess.run(
-        ["git", "remote", "set-url", "origin", "https://github.com/ellmos-ai/system-explorer.git"],
+        ["git", "remote", "set-url", "origin", "https://github.com/open201miles/system-explorer.git"],
         cwd=provider,
         check=True,
     )

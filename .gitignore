@@ -63,12 +63,24 @@ _after-care/
 # Office- und Mail-Dateien nie committen (Berichte, Vorlagen, Mails).
 # Ausnahmen stehen mit Begründung in tests/office_mail_allowlist.txt und hier als !-Muster.
 # Prüfung: tests/test_tracked_office_files.py
-*.docx
-*.doc
-*.xlsx
-*.xls
-*.odt
-*.ods
-*.pdf
-*.msg
-*.eml
+# Endungen unabhängig von Groß-/Kleinschreibung (Bericht.DOCX, scan.PDF).
+*.[dD][oO][cC][xX]
+*.[dD][oO][cC]
+*.[dD][oO][cC][mM]
+*.[dD][oO][tT][xX]
+*.[xX][lL][sS][xX]
+*.[xX][lL][sS]
+*.[xX][lL][sS][mM]
+*.[xX][lL][sS][bB]
+*.[pP][pP][tT][xX]
+*.[pP][pP][tT]
+*.[oO][dD][tT]
+*.[oO][dD][sS]
+*.[oO][dD][pP]
+*.[rR][tT][fF]
+*.[pP][dD][fF]
+*.[mM][sS][gG]
+*.[eE][mM][lL]
+*.[pP][sS][tT]
+*.[oO][sS][tT]
+*.[mM][bB][oO][xX]

@@ -61,5 +61,7 @@ def test_gitignore_blocks_every_office_and_mail_extension():
     probes += [f"tools/NEUER-BERICHT.{ext.upper()}" for ext in EXTENSIONS]
     # Negativkontrolle: gleicher Ort, andere Endung, darf nicht gesperrt sein.
     control = "tools/neuer-bericht.py"
-    ignored = set(_git("check-ignore", "--no-index", *probes, control).splitlines())
+    # core.ignorecase=false: sonst besteht die großgeschriebene Probe auf Windows/macOS auch mit *.docx.
+    args = ("-c", "core.ignorecase=false", "check-ignore", "--no-index", *probes, control)
+    ignored = set(_git(*args).splitlines())
     assert ignored == set(probes)

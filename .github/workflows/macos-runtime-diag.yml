@@ -1,0 +1,121 @@
+name: macOS runtime start diagnosis
+
+# Diagnosis only (T-20261205-266430447): tests/test_ocean_bach_runtime.py::test_bach_runtime_runs_and_stops_through_workspace_control
+# failed on macos-latest with "health not green in 10 s" and empty supervisor.log/runtime.log, while it passes on Linux, Windows and a
+# Mac Studio in 1.5 s. This workflow does not change any test: the timeout patch below touches only the CI checkout.
+# It measures: host name resolution, the supervisor's import time, a process list with the supervisor's stack samples while the test
+# runs, and the same test with a 120 s health timeout and with the shipped 10 s.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/macos-runtime-diag.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    name: Diagnose (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-14]
+        python-version: ["3.12"]
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUNBUFFERED: "1"
+      PYTHONFAULTHANDLER: "1"
+      DIAG: ${{ github.workspace }}/diag
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies (as the CI does)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test,gui]"
+          python -m pip install git+https://github.com/ellmos-ai/task-master.git
+
+      - name: Host facts
+        run: |
+          mkdir -p "$DIAG"
+          {
+            echo "== sw_vers"; sw_vers
+            echo "== uname"; uname -a
+            echo "== hostname"; hostname; scutil --get HostName || true; scutil --get LocalHostName || true
+            echo "== python"; which python; python -VV
+            echo "== cpu/mem"; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+            echo "== load"; uptime
+            echo "== listening ports"; lsof -nP -iTCP -sTCP:LISTEN || true
+            echo "== quarantine/gatekeeper"; spctl --status || true
+          } 2>&1 | tee "$DIAG/host.txt"
+
+      - name: Name resolution and server bind timing
+        run: |
+          python - <<'PY' 2>&1 | tee "$DIAG/net.txt"
+          import socket, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          def timed(label, fn):
+              t = time.perf_counter()
+              try:
+                  value = fn()
+              except Exception as exc:
+                  value = repr(exc)
+              print(f"{label}: {value!r} in {time.perf_counter() - t:.3f}s", flush=True)
+          timed("gethostname", socket.gethostname)
+          timed("gethostbyname(gethostname())", lambda: socket.gethostbyname(socket.gethostname()))
+          timed("getfqdn('127.0.0.1')", lambda: socket.getfqdn("127.0.0.1"))
+          timed("getfqdn()", socket.getfqdn)
+          timed("getaddrinfo(localhost)", lambda: socket.getaddrinfo("localhost", 80)[:1])
+          class H(BaseHTTPRequestHandler):
+              pass
+          timed("ThreadingHTTPServer(127.0.0.1, 0) bind", lambda: ThreadingHTTPServer(("127.0.0.1", 0), H).server_address)
+          PY
+
+      - name: Import time of the supervisor
+        run: |
+          python -X importtime tools/runtime_supervisor.py --help 2> "$DIAG/importtime.raw" > /dev/null || true
+          sort -t'|' -k2 -n -r "$DIAG/importtime.raw" | head -15 | tee "$DIAG/importtime.top.txt"
+
+      - name: The slow test with a 120 s health timeout (CI copy only), with process list and stack samples
+        run: |
+          cp tests/test_ocean_bach_runtime.py "$DIAG/test_ocean_bach_runtime.py.orig"
+          sed -i '' 's/health_timeout=10/health_timeout=120/g' tests/test_ocean_bach_runtime.py
+          grep -c 'health_timeout=120' tests/test_ocean_bach_runtime.py
+          (for i in $(seq 1 90); do date +%T; ps -axo pid,ppid,etime,stat,%cpu,command | grep -E 'python|runtime_supervisor|server.py' | grep -v grep; sleep 1; done) > "$DIAG/ps-120.log" 2>&1 &
+          (sleep 3; for pid in $(pgrep -f 'runtime_supervisor|gui/server.py' || true); do sample "$pid" 2 -file "$DIAG/sample-120-$pid.txt" >/dev/null 2>&1 || true; done; lsof -nP -iTCP -sTCP:LISTEN > "$DIAG/lsof-120.txt" 2>&1 || true) &
+          start=$(date +%s)
+          set +e
+          python -m pytest -s -vv -m slow -k test_bach_runtime_runs_and_stops_through_workspace_control \
+            --basetemp="$DIAG/pytest-120" -p no:cacheprovider --durations=5 2>&1 | tee "$DIAG/test-120.log"
+          echo "pytest exit ${PIPESTATUS[0]} after $(( $(date +%s) - start )) s" | tee -a "$DIAG/test-120.log"
+          cp "$DIAG/test_ocean_bach_runtime.py.orig" tests/test_ocean_bach_runtime.py
+          git status --short tests | tee -a "$DIAG/test-120.log"
+
+      - name: The same test as shipped (10 s), warm runner
+        if: always()
+        run: |
+          (for i in $(seq 1 40); do date +%T; ps -axo pid,ppid,etime,stat,%cpu,command | grep -E 'python|runtime_supervisor|server.py' | grep -v grep; sleep 1; done) > "$DIAG/ps-10.log" 2>&1 &
+          (sleep 3; for pid in $(pgrep -f 'runtime_supervisor|gui/server.py' || true); do sample "$pid" 2 -file "$DIAG/sample-10-$pid.txt" >/dev/null 2>&1 || true; done) &
+          start=$(date +%s)
+          set +e
+          python -m pytest -s -vv -m slow -k test_bach_runtime_runs_and_stops_through_workspace_control \
+            --basetemp="$DIAG/pytest-10" -p no:cacheprovider --durations=5 2>&1 | tee "$DIAG/test-10.log"
+          echo "pytest exit ${PIPESTATUS[0]} after $(( $(date +%s) - start )) s" | tee -a "$DIAG/test-10.log"
+
+      - name: Upload diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-runtime-diag-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: diag
+          if-no-files-found: warn
+          retention-days: 7
